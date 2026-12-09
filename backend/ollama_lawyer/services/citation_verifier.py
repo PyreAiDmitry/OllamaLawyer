@@ -50,7 +50,7 @@ class VerificationReport:
 _CITATION_TAG_RE = re.compile(r"\[(S\d+)\]")
 _STATUTE_RE = re.compile(
     r"(?:(?:ч\.\s*\d+\s+|п\.\s*\d+(?:\.\d+)?\s+)*(?:ст\.|стать[яиейю])\s*(\d+(?:\.\d+)?)"
-    r"(?:\s+(ГК\s*РФ|АПК\s*РФ|ГПК\s*РФ|ТК\s*РФ|НК\s*РФ|УК\s*РФ|КоАП\s*РФ|ЖК\s*РФ|СК\s*РФ|ФЗ[\-\s№]*\d+(?:-ФЗ)?|ЗоЗПП))?)",
+    r"(?:\s+(Федеральн\w*\s+закон\w*(?:\s+от\s+[\d\.]+)?\s*№?\s*\d+(?:-ФЗ)?|ГК\s*РФ|АПК\s*РФ|ГПК\s*РФ|ТК\s*РФ|НК\s*РФ|УК\s*РФ|КоАП\s*РФ|ЖК\s*РФ|СК\s*РФ|ФЗ[\-\s№]*\d+(?:-ФЗ)?|\d+-ФЗ|ЗоЗПП))?)",
     re.IGNORECASE,
 )
 _CASE_NUM_RE = re.compile(
@@ -80,8 +80,11 @@ def _normalize_text_for_match(text: str) -> str:
 
 def _source_supports_statute(source_blob: str, art_num: str, code_raw: str | None) -> bool:
     norm = _normalize_text_for_match(source_blob)
-    # Match article number with "ст.", "статья", "статьи", "статьей", or standalone in locator/quote
-    art_pat = re.compile(rf"(?:ст\.|стать[яиейю]|article)\s*{re.escape(art_num)}\b|\b{re.escape(art_num)}\b")
+    # Require a genuine statutory marker ("ст.", "статья", "статьи", "статьей", "article", or range "ст. 309–310")
+    # so incidental numbers like "Договор № 333" never falsely verify "ст. 333 ГК РФ"
+    art_pat = re.compile(
+        rf"(?:ст\.|стать[яиейю]|статьи|article)\s*(?:\d+(?:\.\d+)?\s*[,\-–и]\s*)*{re.escape(art_num)}\b"
+    )
     if not art_pat.search(norm):
         return False
     if not code_raw:
@@ -89,10 +92,11 @@ def _source_supports_statute(source_blob: str, art_num: str, code_raw: str | Non
     code_norm = re.sub(r"\s+", " ", code_raw.strip().lower().replace("ё", "е"))
     if code_norm in _CODE_SYNONYMS:
         return any(syn in norm for syn in _CODE_SYNONYMS[code_norm])
-    # Federal law number like "ФЗ-38" / "38-ФЗ"
-    law_nums = re.findall(r"\d+", code_norm)
-    if law_nums:
-        return all(num in norm for num in law_nums)
+    # Extract law number (e.g. "38" from "Федерального закона от 13.03.2006 № 38-ФЗ" or "ФЗ-38")
+    fz_match = re.search(r"(?:№\s*|фз[\-\s№]*)(\d+)(?:-фз)?|\b(\d+)-фз\b", code_norm)
+    if fz_match:
+        law_num = fz_match.group(1) or fz_match.group(2)
+        return bool(law_num and re.search(rf"\b{re.escape(law_num)}\b", norm))
     return code_norm in norm
 
 

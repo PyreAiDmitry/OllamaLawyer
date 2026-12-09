@@ -69,6 +69,7 @@ class WorkflowRunner:
         web_results: list[WebSearchResult] | None = None,
         builtin_refs: list[dict[str, Any]] | None = None,
         extra_sources: list[dict[str, Any]] | None = None,
+        post_rag_sources: list[dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
         registry: list[dict[str, Any]] = []
         idx = 1
@@ -91,6 +92,10 @@ class WorkflowRunner:
                     }
                 )
                 idx += 1
+
+        for post_src in post_rag_sources or []:
+            registry.append({"id": f"S{idx}", **post_src})
+            idx += 1
 
         for wr in web_results or []:
             quote_text = wr.full_text[:1400] if wr.fetched_ok and wr.full_text else wr.snippet
@@ -197,6 +202,7 @@ class WorkflowRunner:
         user_prompt: str,
         title: str | None = None,
         folder_ids: list[str] | None = None,
+        document_ids: list[str] | None = None,
         session_id: str | None = None,
         model_override: str | None = None,
         web_search_enabled: bool = True,
@@ -230,6 +236,8 @@ class WorkflowRunner:
                 )
                 session_id = sess["id"]
                 active_folder_ids = sess["folder_ids"]
+            if document_ids:
+                self.repo.attach_documents_to_session(document_ids, session_id)
             self.repo.add_message(
                 session_id,
                 role="user",
@@ -246,7 +254,14 @@ class WorkflowRunner:
             # Step 1: Local RAG retrieval
             rag_result = RetrievalResult()
             if active_folder_ids or (persist_history and session_id):
-                yield SSEEvent(event="status", data={"stage": "rag", "message": "Ищу в документах и умных папках…"})
+                yield SSEEvent(
+                    event="status",
+                    data={
+                        "stage": "rag",
+                        "message": "Ищу в документах и умных папках…",
+                        "session_id": session_id,
+                    },
+                )
                 rag_result = await self.retriever.search(
                     user_prompt,
                     folder_ids=active_folder_ids or None,
@@ -255,13 +270,65 @@ class WorkflowRunner:
                     embedding_model=embedding_model,
                 )
 
+            # Build post-RAG supplementary sources: explicitly attached docs not yet in RAG + Smart Folder notes
+            effective_extra_sources: list[dict[str, Any]] = list(extra_sources or [])
+            post_rag_sources: list[dict[str, Any]] = []
+            seen_extra_keys = {
+                (s.get("document_id"), s.get("title"), s.get("locator"))
+                for s in effective_extra_sources
+            }
+
+            retrieved_doc_ids = {ch.document_id for ch in rag_result.chunks}
+            for did in document_ids or []:
+                if did in retrieved_doc_ids:
+                    continue
+                doc = self.repo.get_document(did)
+                if not doc:
+                    continue
+                for ch in self.repo.list_chunks(document_id=did)[:4]:
+                    key = (did, doc["title"], ch["locator"])
+                    if key not in seen_extra_keys:
+                        seen_extra_keys.add(key)
+                        post_rag_sources.append(
+                            {
+                                "title": doc["title"],
+                                "locator": ch["locator"],
+                                "quote": ch["content"][:1400],
+                                "origin": "local_doc",
+                                "document_id": did,
+                                "url": doc.get("source_url"),
+                            }
+                        )
+
+            for fid in active_folder_ids:
+                folder = self.repo.get_folder(fid)
+                if folder and (folder.get("notes_markdown") or "").strip():
+                    note_title = f"Заметки папки «{folder['name']}»"
+                    key = (None, note_title, "notes.md")
+                    if key not in seen_extra_keys:
+                        seen_extra_keys.add(key)
+                        post_rag_sources.append(
+                            {
+                                "title": note_title,
+                                "locator": "notes.md",
+                                "quote": folder["notes_markdown"].strip()[:1400],
+                                "origin": "local_doc",
+                                "document_id": None,
+                                "url": None,
+                            }
+                        )
+
             # Step 2: Optional anonymized RF legal web search
             web_results: list[WebSearchResult] = []
             executed_queries: list[str] = []
             if web_search_enabled and not offline_mode:
                 yield SSEEvent(
                     event="status",
-                    data={"stage": "web_search", "message": "Ищу актуальные нормы и судебную практику в сети…"},
+                    data={
+                        "stage": "web_search",
+                        "message": "Ищу актуальные нормы и судебную практику в сети…",
+                        "session_id": session_id,
+                    },
                 )
                 raw_queries = web_query_hints or [sanitize_search_query(user_prompt, max_chars=120)]
                 try:
@@ -282,7 +349,8 @@ class WorkflowRunner:
                 rag_result=rag_result,
                 web_results=web_results,
                 builtin_refs=builtin_refs,
-                extra_sources=extra_sources,
+                extra_sources=effective_extra_sources,
+                post_rag_sources=post_rag_sources,
             )
             sources_prompt = self.format_sources_for_prompt(registry)
 

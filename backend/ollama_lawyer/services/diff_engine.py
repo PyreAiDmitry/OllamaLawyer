@@ -5,6 +5,10 @@ import re
 from typing import Any
 
 _NUMBER_RE = re.compile(r"\d+(?:[\s\u00a0.,]\d+)*\s*(?:%|руб\.?|₽|дн(?:ей|я)?|месяц\w*|лет|год\w*|USD|EUR)?", re.IGNORECASE)
+_MONTH_RE = re.compile(
+    r"\b(?:январ\w*|феврал\w*|март\w*|апрел\w*|ма[йяею]\w*|июн\w*|июл\w*|август\w*|сентябр\w*|октябр\w*|ноябр\w*|декабр\w*)\b",
+    re.IGNORECASE,
+)
 _NEGATION_RE = re.compile(r"\b(?:не|без|ни|кроме|исключая|отсутств\w*|освобожда\w*)\b", re.IGNORECASE)
 _MODAL_RE = re.compile(
     r"\b(?:вправе|обязан\w*|должен|должн\w*|может|могут|имеет\s+право|подлежит|допускается|запрещается|односторонн\w*|автоматически|безусловно)\b",
@@ -47,6 +51,11 @@ def _assess_heuristic_risk(old_text: str, new_text: str, change_type: str) -> tu
     new_nums = [re.sub(r"\s+", "", m.group(0).lower()) for m in _NUMBER_RE.finditer(new_text)]
     if old_nums != new_nums:
         reasons.append("Изменены числовые значения, суммы, проценты или сроки")
+
+    old_months = [m.group(0).lower() for m in _MONTH_RE.finditer(old_text)]
+    new_months = [m.group(0).lower() for m in _MONTH_RE.finditer(new_text)]
+    if old_months != new_months:
+        reasons.append("Изменена дата или месяц исполнения обязательства (сроки)")
 
     old_negs = sorted(m.group(0).lower() for m in _NEGATION_RE.finditer(old_text))
     new_negs = sorted(m.group(0).lower() for m in _NEGATION_RE.finditer(new_text))

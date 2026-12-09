@@ -1,10 +1,14 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
+  Copy,
   Download,
   FileArchive,
+  Globe,
+  Pencil,
   RefreshCw,
   Send,
   Share2,
+  Square,
   Star,
   Trash2,
 } from "lucide-react";
@@ -26,6 +30,7 @@ interface Props {
   serverPort: number;
   lanEnabled: boolean;
   onFoldersChanged: () => void;
+  onFolderDeleted?: () => void;
   onCitationsUpdate: (citations: CitationItem[], unverified: UnverifiedClaim[], webQueries: string[]) => void;
   activeCitationId: string | null;
   onSelectCitation: (id: string) => void;
@@ -38,19 +43,27 @@ export const SmartFolderPage: React.FC<Props> = ({
   serverPort,
   lanEnabled,
   onFoldersChanged,
+  onFolderDeleted,
   onCitationsUpdate,
   activeCitationId,
   onSelectCitation,
 }) => {
   const [folder, setFolder] = useState<SmartFolder | null>(null);
   const [notesDraft, setNotesDraft] = useState("");
+  const notesDirtyRef = useRef(false);
   const [savingNotes, setSavingNotes] = useState(false);
+  const [pageError, setPageError] = useState<string | null>(null);
 
   // Q&A state
   const [question, setQuestion] = useState("");
   const [qaAnswer, setQaAnswer] = useState("");
   const [qaUnverified, setQaUnverified] = useState<UnverifiedClaim[]>([]);
   const [qaRunning, setQaRunning] = useState(false);
+  const [qaWebSearch, setQaWebSearch] = useState(!offlineMode);
+  const [qaSessionId, setQaSessionId] = useState<string | null>(null);
+  const [qaExporting, setQaExporting] = useState(false);
+  const qaSessionRef = useRef<string | null>(null);
+  const qaAbortRef = useRef<AbortController | null>(null);
 
   // Native <dialog> LAN Share modal (Modern Web Guidance)
   const shareDialogRef = useRef<HTMLDialogElement>(null);
@@ -60,88 +73,196 @@ export const SmartFolderPage: React.FC<Props> = ({
   const [newlyCreatedLink, setNewlyCreatedLink] = useState<ShareLinkRecord | null>(null);
   const importRef = useRef<HTMLInputElement>(null);
 
-  const loadFolder = async () => {
-    const data = await api.getFolder(folderId);
-    setFolder(data);
-    setNotesDraft(data.notes_markdown || "");
+  const loadFolder = async (syncNotes = false) => {
+    try {
+      const data = await api.getFolder(folderId);
+      setFolder(data);
+      if (syncNotes || !notesDirtyRef.current) {
+        setNotesDraft(data.notes_markdown || "");
+        notesDirtyRef.current = false;
+      }
+    } catch (e) {
+      setPageError((e as Error).message || "Не удалось загрузить умную папку.");
+    }
   };
 
   useEffect(() => {
-    void loadFolder();
+    notesDirtyRef.current = false;
+    setPageError(null);
+    setQaAnswer("");
+    setQaUnverified([]);
+    setQaSessionId(null);
+    qaSessionRef.current = null;
+    void loadFolder(true);
   }, [folderId]);
 
   useEffect(() => {
     if (lanIps.length > 0) setSelectedLanIp(lanIps[0]);
   }, [lanIps]);
 
-  // Poll indexing status if any document is queued/processing
+  // Poll indexing status without overwriting unsaved notes edits (I2)
   useEffect(() => {
     const docs = folder?.documents || [];
     if (!docs.some((d) => d.status === "queued" || d.status === "processing")) return;
-    const t = setInterval(() => void loadFolder(), 1500);
+    const t = setInterval(() => void loadFolder(false), 1500);
     return () => clearInterval(t);
   }, [folder]);
 
   if (!folder) {
-    return <div className="surface-card">Загрузка умной папки…</div>;
+    return (
+      <div className="surface-card">
+        {pageError ? <div className="alert-banner alert-danger">{pageError}</div> : "Загрузка умной папки…"}
+      </div>
+    );
   }
 
   const handleUpload = async (files: File[]) => {
-    for (const f of files) {
-      await api.uploadToFolder(folderId, f);
+    setPageError(null);
+    try {
+      for (const f of files) {
+        await api.uploadToFolder(folderId, f);
+      }
+      await loadFolder(false);
+      onFoldersChanged();
+    } catch (e) {
+      setPageError((e as Error).message || "Ошибка загрузки файла.");
     }
-    await loadFolder();
-    onFoldersChanged();
   };
 
   const handleSaveNotes = async () => {
     setSavingNotes(true);
+    setPageError(null);
     try {
       await api.updateFolder(folderId, { notes_markdown: notesDraft });
-      await loadFolder();
+      notesDirtyRef.current = false;
+      await loadFolder(true);
+    } catch (e) {
+      setPageError((e as Error).message || "Не удалось сохранить заметки.");
     } finally {
       setSavingNotes(false);
     }
   };
 
+  const handleRenameFolder = async () => {
+    const nextName = window.prompt("Новое название умной папки:", folder.name);
+    if (!nextName || !nextName.trim() || nextName.trim() === folder.name) return;
+    setPageError(null);
+    try {
+      await api.updateFolder(folderId, { name: nextName.trim() });
+      await loadFolder(false);
+      onFoldersChanged();
+    } catch (e) {
+      setPageError((e as Error).message || "Не удалось переименовать папку.");
+    }
+  };
+
+  const handleDeleteFolder = async () => {
+    if (!window.confirm(`Удалить умную папку «${folder.name}» и все загруженные в неё файлы?`)) return;
+    setPageError(null);
+    try {
+      await api.deleteFolder(folderId);
+      onFoldersChanged();
+      onFolderDeleted?.();
+    } catch (e) {
+      setPageError((e as Error).message || "Не удалось удалить папку.");
+    }
+  };
+
   const handleAskFolder = async () => {
     if (!question.trim()) return;
+    const ctrl = new AbortController();
+    qaAbortRef.current = ctrl;
     setQaRunning(true);
+    setPageError(null);
     setQaAnswer("");
+    setQaUnverified([]);
+    setQaSessionId(null);
+    qaSessionRef.current = null;
     let acc = "";
-    await streamSSE(
-      "/api/workflows/smart_folder_qa/run",
-      {
-        folder_id: folderId,
-        prompt: question.trim(),
-        web_search_enabled: !offlineMode,
-      },
-      {
-        onEvent: (ev, data) => {
-          if (ev === "token") {
-            acc += String(data.text || "");
-            setQaAnswer(acc);
-          } else if (ev === "verification") {
-            setQaUnverified((data.unverified_claims as UnverifiedClaim[]) || []);
-            onCitationsUpdate(
-              (data.citations as CitationItem[]) || [],
-              (data.unverified_claims as UnverifiedClaim[]) || [],
-              (data.web_queries as string[]) || []
-            );
-          }
+    try {
+      await streamSSE(
+        "/api/workflows/smart_folder_qa/run",
+        {
+          folder_id: folderId,
+          prompt: question.trim(),
+          web_search_enabled: qaWebSearch && !offlineMode,
         },
+        {
+          onEvent: (ev, data) => {
+            if (ev === "status" && data.session_id) {
+              const sid = String(data.session_id);
+              qaSessionRef.current = sid;
+              setQaSessionId(sid);
+            } else if (ev === "token") {
+              acc += String(data.text || "");
+              setQaAnswer(acc);
+            } else if (ev === "verification") {
+              setQaUnverified((data.unverified_claims as UnverifiedClaim[]) || []);
+              onCitationsUpdate(
+                (data.citations as CitationItem[]) || [],
+                (data.unverified_claims as UnverifiedClaim[]) || [],
+                (data.web_queries as string[]) || []
+              );
+            } else if (ev === "error") {
+              setPageError(String(data.message || "Ошибка при обращении к модели."));
+            } else if (ev === "done" && data.session_id) {
+              const sid = String(data.session_id);
+              qaSessionRef.current = sid;
+              setQaSessionId(sid);
+              onFoldersChanged();
+            }
+          },
+          onError: (err) => setPageError(err),
+        },
+        ctrl.signal
+      );
+    } catch (e) {
+      setPageError((e as Error).message || "Не удалось выполнить вопрос по папке.");
+    } finally {
+      qaAbortRef.current = null;
+      setQaRunning(false);
+    }
+  };
+
+  const handleStopQa = async () => {
+    qaAbortRef.current?.abort();
+    const sid = qaSessionRef.current || qaSessionId;
+    if (sid) {
+      try {
+        await api.stopSession(sid);
+      } catch {
+        // ignore
       }
-    );
+    }
     setQaRunning(false);
   };
 
+  const handleExportQaDocx = async () => {
+    const sid = qaSessionRef.current || qaSessionId;
+    if (!sid) return;
+    setQaExporting(true);
+    setPageError(null);
+    try {
+      await api.exportSessionDocx(sid, "report");
+    } catch (e) {
+      setPageError((e as Error).message || "Не удалось выгрузить .docx.");
+    } finally {
+      setQaExporting(false);
+    }
+  };
+
   const handleCreateShare = async () => {
-    const link = await api.createShareLink(folderId, {
-      access_level: shareLevel,
-      allow_file_download: shareAllowDl,
-    });
-    setNewlyCreatedLink(link);
-    await loadFolder();
+    setPageError(null);
+    try {
+      const link = await api.createShareLink(folderId, {
+        access_level: shareLevel,
+        allow_file_download: shareAllowDl,
+      });
+      setNewlyCreatedLink(link);
+      await loadFolder(false);
+    } catch (e) {
+      setPageError((e as Error).message || "Не удалось создать ссылку доступа.");
+    }
   };
 
   const docs: DocumentRecord[] = folder.documents || [];
@@ -149,6 +270,8 @@ export const SmartFolderPage: React.FC<Props> = ({
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      {pageError && <div className="alert-banner alert-danger">{pageError}</div>}
+
       <div className="surface-card">
         <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
           <div>
@@ -158,6 +281,9 @@ export const SmartFolderPage: React.FC<Props> = ({
             )}
           </div>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            <button type="button" className="btn btn-sm" onClick={() => void handleRenameFolder()}>
+              <Pencil size={13} /> Переименовать
+            </button>
             <button
               type="button"
               className="btn btn-sm"
@@ -174,6 +300,9 @@ export const SmartFolderPage: React.FC<Props> = ({
             <button type="button" className="btn btn-sm" onClick={() => importRef.current?.click()}>
               <FileArchive size={14} /> Импорт пакета
             </button>
+            <button type="button" className="btn btn-sm btn-danger" onClick={() => void handleDeleteFolder()}>
+              <Trash2 size={13} /> Удалить папку
+            </button>
             <input
               ref={importRef}
               type="file"
@@ -182,9 +311,15 @@ export const SmartFolderPage: React.FC<Props> = ({
               onChange={async (e) => {
                 const file = e.target.files?.[0];
                 if (!file) return;
-                await api.importFolderPkg(file);
-                onFoldersChanged();
-                e.target.value = "";
+                setPageError(null);
+                try {
+                  await api.importFolderPkg(file);
+                  onFoldersChanged();
+                } catch (err) {
+                  setPageError((err as Error).message || "Ошибка импорта архива .olawpkg.zip.");
+                } finally {
+                  e.target.value = "";
+                }
               }}
             />
           </div>
@@ -194,12 +329,22 @@ export const SmartFolderPage: React.FC<Props> = ({
           <FileUploader
             onUploadFiles={handleUpload}
             onAddUrl={async (url) => {
-              await api.addUrlToFolder(folderId, url);
-              await loadFolder();
+              setPageError(null);
+              try {
+                await api.addUrlToFolder(folderId, url);
+                await loadFolder(false);
+              } catch (e) {
+                setPageError((e as Error).message || "Не удалось добавить URL.");
+              }
             }}
             onAddVideoUrl={async (url) => {
-              await api.addVideoUrlToFolder(folderId, url);
-              await loadFolder();
+              setPageError(null);
+              try {
+                await api.addVideoUrlToFolder(folderId, url);
+                await loadFolder(false);
+              } catch (e) {
+                setPageError((e as Error).message || "Не удалось добавить ссылку на видео.");
+              }
             }}
             offlineMode={offlineMode}
           />
@@ -248,7 +393,7 @@ export const SmartFolderPage: React.FC<Props> = ({
                         className={`btn btn-sm${d.is_template ? " btn-primary" : ""}`}
                         onClick={async () => {
                           await api.patchDocument(d.id, { is_template: !d.is_template });
-                          await loadFolder();
+                          await loadFolder(false);
                         }}
                         title="Использовать как шаблон в Режиме 2"
                       >
@@ -263,7 +408,7 @@ export const SmartFolderPage: React.FC<Props> = ({
                             className="btn btn-sm"
                             onClick={async () => {
                               await api.retryDocument(d.id);
-                              await loadFolder();
+                              await loadFolder(false);
                             }}
                           >
                             <RefreshCw size={12} /> Повторить
@@ -274,7 +419,7 @@ export const SmartFolderPage: React.FC<Props> = ({
                           className="btn btn-sm btn-ghost"
                           onClick={async () => {
                             await api.deleteDocument(d.id);
-                            await loadFolder();
+                            await loadFolder(false);
                             onFoldersChanged();
                           }}
                           aria-label={`Удалить ${d.title}`}
@@ -304,13 +449,27 @@ export const SmartFolderPage: React.FC<Props> = ({
           style={{ minHeight: 80 }}
           placeholder="Ключевые реквизиты, договорённости, сроки, контакты…"
           value={notesDraft}
-          onChange={(e) => setNotesDraft(e.target.value)}
+          onChange={(e) => {
+            notesDirtyRef.current = true;
+            setNotesDraft(e.target.value);
+          }}
         />
       </div>
 
       {/* Direct Q&A over Smart Folder */}
       <div className="surface-card">
-        <h2 style={{ fontSize: 16, marginBottom: 10 }}>Вопрос или подготовка материала по этой папке</h2>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap", marginBottom: 10 }}>
+          <h2 style={{ fontSize: 16 }}>Вопрос или подготовка материала по этой папке</h2>
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12.5 }}>
+            <input
+              type="checkbox"
+              checked={qaWebSearch && !offlineMode}
+              disabled={offlineMode}
+              onChange={(e) => setQaWebSearch(e.target.checked)}
+            />
+            <Globe size={13} /> Поиск практики в сети
+          </label>
+        </div>
         <div style={{ display: "flex", gap: 8 }}>
           <input
             className="input"
@@ -321,17 +480,42 @@ export const SmartFolderPage: React.FC<Props> = ({
               if (e.key === "Enter" && !qaRunning) void handleAskFolder();
             }}
           />
-          <button
-            type="button"
-            className="btn btn-primary"
-            disabled={qaRunning || !question.trim()}
-            onClick={() => void handleAskFolder()}
-          >
-            <Send size={14} /> {qaRunning ? "Думаю…" : "Спросить"}
-          </button>
+          {qaRunning ? (
+            <button type="button" className="btn btn-danger" onClick={() => void handleStopQa()}>
+              <Square size={14} /> Остановить
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={!question.trim()}
+              onClick={() => void handleAskFolder()}
+            >
+              <Send size={14} /> Спросить
+            </button>
+          )}
         </div>
         {qaAnswer && (
           <div style={{ marginTop: 14 }}>
+            <div style={{ display: "flex", gap: 6, justifyContent: "flex-end", marginBottom: 8 }}>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => navigator.clipboard?.writeText(qaAnswer)}
+              >
+                <Copy size={13} /> Markdown
+              </button>
+              {qaSessionId && !qaRunning && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={qaExporting}
+                  onClick={() => void handleExportQaDocx()}
+                >
+                  <Download size={13} /> Отчёт .docx
+                </button>
+              )}
+            </div>
             <MarkdownWithCitations
               content={qaAnswer}
               unverifiedClaims={qaUnverified}
@@ -416,7 +600,7 @@ export const SmartFolderPage: React.FC<Props> = ({
                       className="btn btn-sm btn-danger"
                       onClick={async () => {
                         await api.revokeShareLink(s.id);
-                        await loadFolder();
+                        await loadFolder(false);
                       }}
                     >
                       Отозвать

@@ -134,6 +134,26 @@ export const api = {
     return (await resp.json()) as DocumentRecord;
   },
 
+  attachAdhocUrl: (
+    url: string,
+    sourceType: "web_url" | "video_url" = "web_url",
+    sessionId?: string | null,
+    htmlMode = "article",
+    videoMode = "transcript"
+  ) =>
+    jsonRequest<DocumentRecord>(
+      sessionId ? `/api/workflows/sessions/${sessionId}/attach-url` : "/api/workflows/sessions/adhoc-url",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          url,
+          source_type: sourceType,
+          html_mode: htmlMode,
+          video_mode: videoMode,
+        }),
+      }
+    ),
+
   addUrlToFolder: (folderId: string, url: string, htmlMode = "article") =>
     jsonRequest<DocumentRecord>(`/api/folders/${folderId}/url`, {
       method: "POST",

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import io
 import os
 import re
@@ -262,36 +263,62 @@ def parse_html_content(
 
     segments: list[ParsedSegment] = []
     if mode == "ad_full":
-        # Preserve header, main, footer (ERID, INN, disclaimers), and image alt attributes
+        # Preserve header, main/body, footer (ERID, INN, disclaimers), and image alt attributes
         for tag in soup(["script", "style", "noscript"]):
             tag.decompose()
-
-        for section_name, selector in [
-            ("Шапка страницы", "header"),
-            ("Основной контент", "main, article"),
-            ("Подвал и реквизиты", "footer"),
-        ]:
-            found = soup.select(selector)
-            texts = [el.get_text(" ", strip=True) for el in found if el.get_text(" ", strip=True)]
-            if texts:
-                segments.append(
-                    ParsedSegment(
-                        text="\n".join(texts),
-                        locator=section_name,
-                        metadata={"url": url, "section": section_name},
-                    )
-                )
-
-        if not segments:
-            body_text = soup.get_text("\n", strip=True)
-            if body_text:
-                segments.append(ParsedSegment(text=body_text, locator="Полная страница", metadata={"url": url}))
 
         alt_texts = [
             img.get("alt", "").strip()
             for img in soup.find_all("img")
             if img.get("alt") and img.get("alt", "").strip()
         ]
+
+        header_els = soup.select("header")
+        header_texts = [el.get_text(" ", strip=True) for el in header_els if el.get_text(" ", strip=True)]
+        footer_els = soup.select("footer")
+        footer_texts = [el.get_text(" ", strip=True) for el in footer_els if el.get_text(" ", strip=True)]
+        main_els = soup.select("main, article")
+        main_texts = [el.get_text(" ", strip=True) for el in main_els if el.get_text(" ", strip=True)]
+
+        if header_texts:
+            segments.append(
+                ParsedSegment(
+                    text="\n".join(header_texts),
+                    locator="Шапка страницы",
+                    metadata={"url": url, "section": "Шапка страницы"},
+                )
+            )
+        if main_texts:
+            segments.append(
+                ParsedSegment(
+                    text="\n".join(main_texts),
+                    locator="Основной контент",
+                    metadata={"url": url, "section": "Основной контент"},
+                )
+            )
+        else:
+            # Div-based landing pages (Tilda, Bitrix, etc.) often have <header>/<footer> without <main>/<article>
+            for el in header_els + footer_els:
+                el.decompose()
+            body_root = soup.body or soup
+            body_text = body_root.get_text("\n", strip=True)
+            if body_text:
+                segments.append(
+                    ParsedSegment(
+                        text=body_text,
+                        locator="Основной контент",
+                        metadata={"url": url, "section": "Основной контент"},
+                    )
+                )
+        if footer_texts:
+            segments.append(
+                ParsedSegment(
+                    text="\n".join(footer_texts),
+                    locator="Подвал и реквизиты",
+                    metadata={"url": url, "section": "Подвал и реквизиты"},
+                )
+            )
+
         if alt_texts:
             segments.append(
                 ParsedSegment(
@@ -370,23 +397,17 @@ def _parse_vtt_subtitles(vtt_text: str) -> list[ParsedSegment]:
     return segments
 
 
-async def parse_video_url(
-    url: str,
+def _parse_video_url_sync(
+    safe_url: str,
     *,
     mode: Literal["transcript", "ad_frames"] = "transcript",
-    offline_mode: bool = False,
     max_duration_seconds: int = 3600,
     max_keyframes: int = 8,
+    max_filesize_bytes: int = 150 * 1024 * 1024,
     whisper_fn: Callable[[Path], list[dict[str, Any]]] | None = None,
     ocr_fn: Callable[[bytes], str] | None = None,
     frame_extractor_fn: Callable[[Path, int], list[tuple[float, bytes]]] | None = None,
-    resolver: Callable[..., Any] = socket.getaddrinfo,
 ) -> ParsedDocument:
-    if offline_mode:
-        raise OfflineBlockedError("Режим «Только офлайн» включён: загрузка видео по ссылкам заблокирована.")
-
-    safe_url = validate_public_url(url, resolver=resolver)
-
     import yt_dlp
 
     with tempfile.TemporaryDirectory(prefix="olaw_yt_") as td:
@@ -395,6 +416,7 @@ async def parse_video_url(
             "noplaylist": True,
             "quiet": True,
             "no_warnings": True,
+            "max_filesize": max_filesize_bytes,
             "outtmpl": str(tmp_dir / "media.%(ext)s"),
         }
 
@@ -463,3 +485,33 @@ async def parse_video_url(
         parsed.metadata["url"] = safe_url
         parsed.metadata["format"] = "video_url"
         return parsed
+
+
+async def parse_video_url(
+    url: str,
+    *,
+    mode: Literal["transcript", "ad_frames"] = "transcript",
+    offline_mode: bool = False,
+    max_duration_seconds: int = 3600,
+    max_keyframes: int = 8,
+    max_filesize_bytes: int = 150 * 1024 * 1024,
+    whisper_fn: Callable[[Path], list[dict[str, Any]]] | None = None,
+    ocr_fn: Callable[[bytes], str] | None = None,
+    frame_extractor_fn: Callable[[Path, int], list[tuple[float, bytes]]] | None = None,
+    resolver: Callable[..., Any] = socket.getaddrinfo,
+) -> ParsedDocument:
+    if offline_mode:
+        raise OfflineBlockedError("Режим «Только офлайн» включён: загрузка видео по ссылкам заблокирована.")
+
+    safe_url = validate_public_url(url, resolver=resolver)
+    return await asyncio.to_thread(
+        _parse_video_url_sync,
+        safe_url,
+        mode=mode,
+        max_duration_seconds=max_duration_seconds,
+        max_keyframes=max_keyframes,
+        max_filesize_bytes=max_filesize_bytes,
+        whisper_fn=whisper_fn,
+        ocr_fn=ocr_fn,
+        frame_extractor_fn=frame_extractor_fn,
+    )

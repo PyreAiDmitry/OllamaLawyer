@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
 import { CitationPanel } from "../components/CitationPanel";
@@ -6,6 +6,7 @@ import { DiffViewer } from "../components/DiffViewer";
 import { MarkdownWithCitations } from "../components/MarkdownWithCitations";
 import { RedlineChecklist } from "../components/RedlineChecklist";
 import { SharedFolderView } from "../pages/SharedFolderView";
+import { SmartFolderPage } from "../pages/SmartFolderPage";
 
 describe("OllamaLawyer frontend components", () => {
   it("MarkdownWithCitations renders clickable [S1] badges and unverified warnings", () => {
@@ -176,6 +177,70 @@ describe("OllamaLawyer frontend components", () => {
     expect(await screen.findByText("Общее дело №7")).toBeInTheDocument();
     expect(screen.getByText(/Гостевой доступ/i)).toBeInTheDocument();
     expect(screen.queryByText(/Настройки Ollama/i)).not.toBeInTheDocument();
+
+    // I11: A Q&A error must NOT wipe the folder view — must show inline error while folder stays visible
+    mockFetch.mockResolvedValueOnce({ ok: false, status: 500, json: async () => ({ detail: "Ollama недоступна" }) });
+    fireEvent.change(screen.getByPlaceholderText(/Ваш вопрос/i), { target: { value: "Что в иске?" } });
+    fireEvent.click(screen.getByRole("button", { name: /Спросить/i }));
+    expect(await screen.findByText(/Ollama недоступна/)).toBeInTheDocument();
+    expect(screen.getByText("Общее дело №7")).toBeInTheDocument();
+    vi.unstubAllGlobals();
+  });
+
+  it("SmartFolderPage background polling does not clobber unsaved notes edits (I2)", async () => {
+    let callCount = 0;
+    const mockFetch = vi.fn().mockImplementation(async () => {
+      callCount += 1;
+      return {
+        ok: true,
+        json: async () => ({
+          id: "f-poll",
+          name: "Папка с заметками",
+          description: "",
+          tags: [],
+          notes_markdown: "Исходная заметка",
+          created_at: "2026-12-09T12:00:00Z",
+          updated_at: "2026-12-09T12:00:00Z",
+          documents: [
+            {
+              id: "d-proc",
+              title: "scan.pdf",
+              source_type: "file",
+              mime_type: "application/pdf",
+              is_template: false,
+              status: callCount === 1 ? "processing" : "ready",
+              created_at: "2026-12-09T12:00:00Z",
+            },
+          ],
+          share_links: [],
+        }),
+      };
+    });
+    vi.stubGlobal("fetch", mockFetch);
+
+    render(
+      <SmartFolderPage
+        folderId="f-poll"
+        offlineMode={false}
+        lanIps={["127.0.0.1"]}
+        serverPort={8000}
+        lanEnabled={false}
+        onFoldersChanged={() => {}}
+        onCitationsUpdate={() => {}}
+        activeCitationId={null}
+        onSelectCitation={() => {}}
+      />
+    );
+
+    const textarea = (await screen.findByPlaceholderText(/Ключевые реквизиты/i)) as HTMLTextAreaElement;
+    expect(textarea.value).toBe("Исходная заметка");
+
+    fireEvent.change(textarea, { target: { value: "Черновик пользователя — не стирать!" } });
+    expect(textarea.value).toBe("Черновик пользователя — не стирать!");
+
+    // Wait for background poll (1500ms interval) to complete and transition scan.pdf -> ready
+    await waitFor(() => expect(screen.getByText("ready")).toBeInTheDocument(), { timeout: 3500 });
+    expect(textarea.value).toBe("Черновик пользователя — не стирать!");
     vi.unstubAllGlobals();
   });
 });

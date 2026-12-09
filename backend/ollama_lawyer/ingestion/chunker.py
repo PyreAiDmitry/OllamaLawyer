@@ -34,29 +34,33 @@ def _split_segment_preserving_headings(
     base_locator: str,
     max_chars: int,
     overlap_chars: int,
-) -> list[tuple[str, str]]:
+) -> list[tuple[str, str, int]]:
     lines = text.splitlines()
-    blocks: list[tuple[str, str]] = []
+    blocks: list[tuple[str, str, int]] = []
     current_heading = ""
     current_buf: list[str] = []
     current_len = 0
+    current_overlap_len = 0
 
     def flush() -> None:
-        nonlocal current_buf, current_len
+        nonlocal current_buf, current_len, current_overlap_len
         body = "\n".join(current_buf).strip()
         if not body:
             current_buf = []
             current_len = 0
+            current_overlap_len = 0
             return
         loc = f"{base_locator}, {current_heading}" if current_heading and current_heading not in base_locator else base_locator
-        blocks.append((body, loc))
+        blocks.append((body, loc, current_overlap_len))
         if overlap_chars > 0 and len(body) > overlap_chars:
             tail = body[-overlap_chars:].strip()
             current_buf = [tail]
             current_len = len(tail)
+            current_overlap_len = len(tail) + 1  # +1 for newline join
         else:
             current_buf = []
             current_len = 0
+            current_overlap_len = 0
 
     for line in lines:
         stripped = line.strip()
@@ -66,26 +70,26 @@ def _split_segment_preserving_headings(
             continue
 
         if _HEADING_RE.match(stripped):
-            # Flush previous section before advancing heading
             if current_buf and any(x.strip() for x in current_buf):
                 body = "\n".join(current_buf).strip()
                 loc = f"{base_locator}, {current_heading}" if current_heading and current_heading not in base_locator else base_locator
-                blocks.append((body, loc))
+                blocks.append((body, loc, current_overlap_len))
                 current_buf = []
                 current_len = 0
+                current_overlap_len = 0
             current_heading = stripped[:70]
 
         if current_len + len(stripped) + 1 > max_chars and current_buf:
             flush()
 
-        # Hard-split single huge lines if needed
         if len(stripped) > max_chars:
             pos = 0
             step = max(200, max_chars - overlap_chars)
             while pos < len(stripped):
                 part = stripped[pos : pos + max_chars]
                 loc = f"{base_locator}, {current_heading}" if current_heading and current_heading not in base_locator else base_locator
-                blocks.append((part, loc))
+                ov_len = 0 if pos == 0 else max(0, max_chars - step)
+                blocks.append((part, loc, ov_len))
                 pos += step
             continue
 
@@ -95,7 +99,7 @@ def _split_segment_preserving_headings(
     if current_buf and any(x.strip() for x in current_buf):
         body = "\n".join(current_buf).strip()
         loc = f"{base_locator}, {current_heading}" if current_heading and current_heading not in base_locator else base_locator
-        blocks.append((body, loc))
+        blocks.append((body, loc, current_overlap_len))
 
     return blocks
 
@@ -114,7 +118,7 @@ def chunk_document(
         pieces = _split_segment_preserving_headings(
             seg.text, seg.locator or "фрагмент", max_chars=max_chars, overlap_chars=overlap_chars
         )
-        for text_piece, locator in pieces:
+        for text_piece, locator, overlap_prefix_len in pieces:
             chunks.append(
                 {
                     "chunk_index": chunk_index,
@@ -124,7 +128,11 @@ def chunk_document(
                     "embedding_blob": None,
                     "embedding_model": None,
                     "embedding_dim": None,
-                    "metadata": {**seg.metadata, "title": parsed.title},
+                    "metadata": {
+                        **seg.metadata,
+                        "title": parsed.title,
+                        "overlap_prefix_len": overlap_prefix_len,
+                    },
                 }
             )
             chunk_index += 1

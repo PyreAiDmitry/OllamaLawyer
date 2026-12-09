@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import difflib
 import re
 import shutil
@@ -52,6 +53,47 @@ def _w(tag: str) -> str:
     return f"{{{W_NS}}}{tag}"
 
 
+def _has_style(doc: docx.Document, style_name: str) -> bool:
+    try:
+        return style_name in doc.styles
+    except Exception:
+        return False
+
+
+def _safe_add_heading(doc: docx.Document, text: str, level: int = 1) -> Any:
+    style_name = "Title" if level == 0 else f"Heading {level}"
+    if _has_style(doc, style_name):
+        return doc.add_heading(text, level=level)
+    p = doc.add_paragraph()
+    r = p.add_run(text)
+    r.bold = True
+    r.font.size = Pt(16 if level == 0 else 14 if level == 1 else 12.5 if level == 2 else 11.5)
+    return p
+
+
+def _safe_add_bullet(doc: docx.Document, text: str) -> Any:
+    if _has_style(doc, "List Bullet"):
+        return doc.add_paragraph(text, style="List Bullet")
+    return doc.add_paragraph(f"• {text}")
+
+
+def _safe_set_table_grid(doc: docx.Document, tbl: Any) -> None:
+    if _has_style(doc, "Table Grid"):
+        tbl.style = "Table Grid"
+        return
+    # Manual OOXML borders fallback when "Table Grid" is missing (LibreOffice / Russian templates / 1C)
+    tbl_pr = tbl._tbl.tblPr
+    if tbl_pr is None:
+        tbl_pr = etree.SubElement(tbl._tbl, _w("tblPr"))
+    borders = etree.SubElement(tbl_pr, _w("tblBorders"))
+    for edge in ("top", "left", "bottom", "right", "insideH", "insideV"):
+        el = etree.SubElement(borders, _w(edge))
+        el.set(_w("val"), "single")
+        el.set(_w("sz"), "4")
+        el.set(_w("space"), "0")
+        el.set(_w("color"), "BFBFBF")
+
+
 def extract_anchored_blocks(
     docx_path: Path | None,
     plain_text: str | None = None,
@@ -95,8 +137,15 @@ def extract_anchored_blocks(
     return blocks
 
 
-def _make_run_element(text: str, *, deleted: bool = False) -> etree._Element:
+def _make_run_element(
+    text: str,
+    *,
+    deleted: bool = False,
+    rpr_template: etree._Element | None = None,
+) -> etree._Element:
     r = etree.Element(_w("r"))
+    if rpr_template is not None:
+        r.append(copy.deepcopy(rpr_template))
     t_tag = _w("delText") if deleted else _w("t")
     t = etree.SubElement(r, t_tag)
     if text.startswith(" ") or text.endswith(" ") or "  " in text:
@@ -105,100 +154,139 @@ def _make_run_element(text: str, *, deleted: bool = False) -> etree._Element:
     return r
 
 
-def _apply_edit_to_paragraph_xml(
-    p_el: etree._Element,
-    edit: RedlineEdit,
-    *,
-    rev_id_counter: list[int],
-    comment_id: int | None,
-    author: str,
-    iso_date: str,
-) -> bool:
-    """Applies OOXML w:del/w:ins and/or w:commentRangeStart..End directly on a w:p element."""
-    full_text = "".join(t.text or "" for t in p_el.findall(f".//{_w('t')}"))
-    if not full_text.strip():
-        return False
+def _paragraph_text_and_first_rpr(p_el: etree._Element) -> tuple[str, etree._Element | None]:
+    parts: list[str] = []
+    first_rpr: etree._Element | None = None
+    for child in p_el:
+        local = etree.QName(child).localname if isinstance(child.tag, str) else ""
+        if local == "del":
+            continue
+        if local == "r" and first_rpr is None:
+            rpr = child.find(_w("rPr"))
+            if rpr is not None:
+                first_rpr = copy.deepcopy(rpr)
+        for t in child.findall(f".//{_w('t')}"):
+            if t.text:
+                parts.append(t.text)
+    return "".join(parts), first_rpr
 
+
+def _locate_edit_span(full_text: str, edit: RedlineEdit) -> tuple[int, int] | None:
     quote = (edit.target_quote or "").strip()
-    match_start = -1
-    match_end = -1
     if quote:
         idx = full_text.find(quote)
         if idx == -1:
             idx = full_text.lower().find(quote.lower())
         if idx != -1:
-            match_start = idx
-            match_end = idx + len(quote)
-    elif edit.comment_only:
-        match_start = 0
-        match_end = len(full_text)
+            return idx, idx + len(quote)
+        ratio = difflib.SequenceMatcher(None, full_text.lower(), quote.lower()).ratio()
+        if ratio >= 0.55:
+            return 0, len(full_text)
+        return None
+    if edit.comment_only:
+        return 0, len(full_text)
+    return None
 
-    if match_start == -1:
-        # If anchor matched directly, allow whole-paragraph replacement or comment when quote is close
-        if edit.comment_only:
-            match_start = 0
-            match_end = len(full_text)
+
+def _apply_edits_batch_to_paragraph_xml(
+    p_el: etree._Element,
+    edit_entries: list[tuple[RedlineEdit, int | None]],
+    *,
+    rev_id_counter: list[int],
+    author: str,
+    iso_date: str,
+) -> tuple[list[tuple[RedlineEdit, int | None]], list[RedlineEdit]]:
+    """Applies multiple non-overlapping Track Changes & comments to a single w:p in ONE pass.
+
+    Preserves <w:pPr>, sample <w:rPr> formatting, and any pre-existing counterparty <w:del> nodes.
+    Returns (applied_entries, unapplied_edits) so callers never register orphaned comment IDs.
+    """
+    full_text, rpr_tpl = _paragraph_text_and_first_rpr(p_el)
+    if not full_text.strip():
+        return [], [e for e, _ in edit_entries]
+
+    located: list[tuple[int, int, RedlineEdit, int | None]] = []
+    unapplied: list[RedlineEdit] = []
+    for edit, cid in edit_entries:
+        span = _locate_edit_span(full_text, edit)
+        if span is None:
+            unapplied.append(edit)
         else:
-            ratio = difflib.SequenceMatcher(None, full_text.lower(), quote.lower()).ratio()
-            if ratio >= 0.55:
-                match_start = 0
-                match_end = len(full_text)
-            else:
-                return False
+            located.append((span[0], span[1], edit, cid))
 
-    prefix = full_text[:match_start]
-    matched = full_text[match_start:match_end]
-    suffix = full_text[match_end:]
+    if not located:
+        return [], unapplied
 
-    # Preserve paragraph properties (<w:pPr>) and rebuild content cleanly with OOXML revision nodes
+    # Sort by start offset and accept non-overlapping spans; overlapping ones go cleanly to fallback table
+    located.sort(key=lambda item: (item[0], item[1]))
+    accepted: list[tuple[int, int, RedlineEdit, int | None]] = []
+    last_end = 0
+    for start, end, edit, cid in located:
+        if start < last_end:
+            unapplied.append(edit)
+            continue
+        accepted.append((start, end, edit, cid))
+        last_end = end
+
+    # Preserve <w:pPr> and any pre-existing counterparty <w:del> elements at end/start
     ppr = p_el.find(_w("pPr"))
+    existing_dels = [copy.deepcopy(c) for c in p_el if isinstance(c.tag, str) and etree.QName(c).localname == "del"]
+
     for child in list(p_el):
         if child is not ppr:
             p_el.remove(child)
 
-    if prefix:
-        p_el.append(_make_run_element(prefix))
+    for prev_del in existing_dels:
+        p_el.append(prev_del)
 
-    if comment_id is not None:
-        crs = etree.Element(_w("commentRangeStart"))
-        crs.set(_w("id"), str(comment_id))
-        p_el.append(crs)
+    cursor = 0
+    for start, end, edit, cid in accepted:
+        if start > cursor:
+            p_el.append(_make_run_element(full_text[cursor:start], rpr_template=rpr_tpl))
 
-    if edit.comment_only or not edit.replacement_text:
-        p_el.append(_make_run_element(matched))
-    else:
-        del_id = rev_id_counter[0]
-        rev_id_counter[0] += 1
-        ins_id = rev_id_counter[0]
-        rev_id_counter[0] += 1
+        matched = full_text[start:end]
+        if cid is not None:
+            crs = etree.Element(_w("commentRangeStart"))
+            crs.set(_w("id"), str(cid))
+            p_el.append(crs)
 
-        del_el = etree.Element(_w("del"))
-        del_el.set(_w("id"), str(del_id))
-        del_el.set(_w("author"), author)
-        del_el.set(_w("date"), iso_date)
-        del_el.append(_make_run_element(matched, deleted=True))
-        p_el.append(del_el)
+        if edit.comment_only or not edit.replacement_text:
+            p_el.append(_make_run_element(matched, rpr_template=rpr_tpl))
+        else:
+            del_id = rev_id_counter[0]
+            rev_id_counter[0] += 1
+            ins_id = rev_id_counter[0]
+            rev_id_counter[0] += 1
 
-        ins_el = etree.Element(_w("ins"))
-        ins_el.set(_w("id"), str(ins_id))
-        ins_el.set(_w("author"), author)
-        ins_el.set(_w("date"), iso_date)
-        ins_el.append(_make_run_element(edit.replacement_text, deleted=False))
-        p_el.append(ins_el)
+            del_el = etree.Element(_w("del"))
+            del_el.set(_w("id"), str(del_id))
+            del_el.set(_w("author"), author)
+            del_el.set(_w("date"), iso_date)
+            del_el.append(_make_run_element(matched, deleted=True, rpr_template=rpr_tpl))
+            p_el.append(del_el)
 
-    if comment_id is not None:
-        cre = etree.Element(_w("commentRangeEnd"))
-        cre.set(_w("id"), str(comment_id))
-        p_el.append(cre)
-        ref_r = etree.Element(_w("r"))
-        ref_el = etree.SubElement(ref_r, _w("commentReference"))
-        ref_el.set(_w("id"), str(comment_id))
-        p_el.append(ref_r)
+            ins_el = etree.Element(_w("ins"))
+            ins_el.set(_w("id"), str(ins_id))
+            ins_el.set(_w("author"), author)
+            ins_el.set(_w("date"), iso_date)
+            ins_el.append(_make_run_element(edit.replacement_text, deleted=False, rpr_template=rpr_tpl))
+            p_el.append(ins_el)
 
-    if suffix:
-        p_el.append(_make_run_element(suffix))
+        if cid is not None:
+            cre = etree.Element(_w("commentRangeEnd"))
+            cre.set(_w("id"), str(cid))
+            p_el.append(cre)
+            ref_r = etree.Element(_w("r"))
+            ref_el = etree.SubElement(ref_r, _w("commentReference"))
+            ref_el.set(_w("id"), str(cid))
+            p_el.append(ref_r)
 
-    return True
+        cursor = end
+
+    if cursor < len(full_text):
+        p_el.append(_make_run_element(full_text[cursor:], rpr_template=rpr_tpl))
+
+    return [(e, cid) for _, _, e, cid in accepted], unapplied
 
 
 def _inject_comments_part_into_docx(
@@ -217,7 +305,6 @@ def _inject_comments_part_into_docx(
             ct_bytes = zin.read("[Content_Types].xml")
             rels_bytes = zin.read("word/_rels/document.xml.rels")
 
-            # Build or extend word/comments.xml
             if existing_comments_xml:
                 comments_root = etree.fromstring(existing_comments_xml)
             else:
@@ -232,7 +319,6 @@ def _inject_comments_part_into_docx(
                 p = etree.SubElement(c_el, _w("p"))
                 p.append(_make_run_element(c["text"]))
 
-            # Register comments.xml in [Content_Types].xml
             ct_root = etree.fromstring(ct_bytes)
             has_override = any(
                 el.get("PartName") == "/word/comments.xml" for el in ct_root.findall(f"{{{CT_NS}}}Override")
@@ -242,7 +328,6 @@ def _inject_comments_part_into_docx(
                 ov.set("PartName", "/word/comments.xml")
                 ov.set("ContentType", COMMENTS_CONTENT_TYPE)
 
-            # Register relationship in word/_rels/document.xml.rels
             rels_root = etree.fromstring(rels_bytes)
             has_rel = any(
                 el.get("Type") == COMMENTS_REL_TYPE for el in rels_root.findall(f"{{{REL_NS}}}Relationship")
@@ -278,6 +363,19 @@ def _inject_comments_part_into_docx(
         shutil.copy2(tmp_zip, docx_path)
 
 
+def _format_comment_text(edit: RedlineEdit) -> str:
+    parts = []
+    if edit.risk_level:
+        parts.append(f"[Риск: {edit.risk_level.upper()}]")
+    if edit.comment:
+        parts.append(edit.comment)
+    if edit.legal_basis:
+        parts.append(f"Основание: {edit.legal_basis}")
+    if edit.citations:
+        parts.append(f"Источники: {', '.join(edit.citations)}")
+    return " ".join(parts).strip()
+
+
 def apply_track_changes_docx(
     source_docx: Path | None,
     fallback_text: str | None,
@@ -298,8 +396,8 @@ def apply_track_changes_docx(
             if para.strip():
                 doc.add_paragraph(para.strip())
 
-    # Index all paragraphs and table cell paragraphs by anchor_id
-    anchor_map: dict[str, etree._Element] = {}
+    # Index paragraphs and table cells
+    anchor_map: dict[str, list[etree._Element]] = {}
     all_p_elements: list[etree._Element] = []
     p_idx = 0
     t_idx = 0
@@ -309,7 +407,7 @@ def apply_track_changes_docx(
             txt = "".join(t.text or "" for t in child.findall(f".//{_w('t')}")).strip()
             if txt:
                 p_idx += 1
-                anchor_map[f"P{p_idx}"] = child
+                anchor_map[f"P{p_idx}"] = [child]
                 all_p_elements.append(child)
         elif local == "tbl":
             t_idx += 1
@@ -317,10 +415,9 @@ def apply_track_changes_docx(
                 for c_i, tc in enumerate(tr.findall(_w("tc")), start=1):
                     ps = tc.findall(_w("p"))
                     if ps:
-                        anchor_map[f"T{t_idx}.R{r_i}.C{c_i}"] = ps[0]
+                        anchor_map[f"T{t_idx}.R{r_i}.C{c_i}"] = ps
                         all_p_elements.extend(ps)
 
-    # Determine starting revision/comment IDs safely above any existing ones
     existing_ids = [
         int(v)
         for v in doc.element.xpath(".//@w:id")
@@ -329,69 +426,65 @@ def apply_track_changes_docx(
     next_id = max(existing_ids, default=100) + 1
     rev_counter = [next_id]
     comment_counter = next_id + 1000
-    comments_data: list[dict[str, Any]] = []
 
-    applied_inline = 0
+    # Group matched edits per target w:p element so multiple edits on one paragraph apply in a single clean pass
+    grouped_by_p: dict[int, tuple[etree._Element, list[tuple[RedlineEdit, int | None]]]] = {}
+    comment_text_by_id: dict[int, str] = {}
     unmatched: list[RedlineEdit] = []
 
     for edit in edits:
-        comment_body_parts = []
-        if edit.risk_level:
-            comment_body_parts.append(f"[Риск: {edit.risk_level.upper()}]")
-        if edit.comment:
-            comment_body_parts.append(edit.comment)
-        if edit.legal_basis:
-            comment_body_parts.append(f"Основание: {edit.legal_basis}")
-        if edit.citations:
-            comment_body_parts.append(f"Источники: {', '.join(edit.citations)}")
-        comment_text = " ".join(comment_body_parts).strip()
-
+        ctext = _format_comment_text(edit)
         cid: int | None = None
-        if comment_text:
+        if ctext:
             cid = comment_counter
             comment_counter += 1
+            comment_text_by_id[cid] = ctext
 
-        applied = False
-        # 1) Direct anchor match
+        target_p: etree._Element | None = None
         norm_anchor = (edit.anchor_id or "").strip().strip("[]")
         if norm_anchor and norm_anchor in anchor_map:
-            applied = _apply_edit_to_paragraph_xml(
-                anchor_map[norm_anchor],
-                edit,
-                rev_id_counter=rev_counter,
-                comment_id=cid,
-                author=author,
-                iso_date=iso_date,
-            )
+            for cand_p in anchor_map[norm_anchor]:
+                p_txt, _ = _paragraph_text_and_first_rpr(cand_p)
+                if _locate_edit_span(p_txt, edit) is not None:
+                    target_p = cand_p
+                    break
 
-        # 2) Fallback substring search across all paragraphs & table cells
-        if not applied and edit.target_quote:
+        if target_p is None and edit.target_quote:
             q_low = edit.target_quote.strip().lower()
-            for p_el in all_p_elements:
-                p_txt = "".join(t.text or "" for t in p_el.findall(f".//{_w('t')}")).lower()
-                if q_low and q_low in p_txt:
-                    applied = _apply_edit_to_paragraph_xml(
-                        p_el,
-                        edit,
-                        rev_id_counter=rev_counter,
-                        comment_id=cid,
-                        author=author,
-                        iso_date=iso_date,
-                    )
-                    if applied:
-                        break
+            for cand_p in all_p_elements:
+                p_txt, _ = _paragraph_text_and_first_rpr(cand_p)
+                if q_low and q_low in p_txt.lower():
+                    target_p = cand_p
+                    break
 
-        if applied:
-            applied_inline += 1
-            if cid is not None:
-                comments_data.append({"id": cid, "text": comment_text})
+        if target_p is not None:
+            pid = id(target_p)
+            if pid not in grouped_by_p:
+                grouped_by_p[pid] = (target_p, [])
+            grouped_by_p[pid][1].append((edit, cid))
         else:
             unmatched.append(edit)
 
-    # Append summary table of all comments / unmatched edits at the end
+    applied_inline = 0
+    comments_data: list[dict[str, Any]] = []
+
+    for p_el, entries in grouped_by_p.values():
+        applied_entries, failed_entries = _apply_edits_batch_to_paragraph_xml(
+            p_el,
+            entries,
+            rev_id_counter=rev_counter,
+            author=author,
+            iso_date=iso_date,
+        )
+        applied_inline += len(applied_entries)
+        unmatched.extend(failed_entries)
+        for _, cid in applied_entries:
+            if cid is not None and cid in comment_text_by_id:
+                comments_data.append({"id": cid, "text": comment_text_by_id[cid]})
+
     if edits:
         doc.add_page_break()
-        doc.add_heading("Сводная таблица замечаний и правок (OllamaLawyer)", level=1)
+        _safe_add_heading(doc, "Сводная таблица замечаний и правок (OllamaLawyer)", level=1)
         if unmatched:
             warn_p = doc.add_paragraph(
                 f"Внимание: {len(unmatched)} правк(и) не удалось однозначно привязать к тексту абзацев — они вынесены в таблицу ниже."
@@ -400,7 +493,7 @@ def apply_track_changes_docx(
                 warn_p.runs[0].bold = True
 
         tbl = doc.add_table(rows=1, cols=5)
-        tbl.style = "Table Grid"
+        _safe_set_table_grid(doc, tbl)
         headers = ["Пункт / Статус", "Риск", "Исходный фрагмент", "Предлагаемая редакция", "Обоснование"]
         for i, h in enumerate(headers):
             tbl.rows[0].cells[i].text = h
@@ -440,7 +533,6 @@ def _extract_placeholders_from_text(text: str) -> list[str]:
     for pat in (_PLACEHOLDER_CURLY_RE, _PLACEHOLDER_BRACKET_RE):
         for m in pat.finditer(text):
             name = m.group(1).strip()
-            # Skip citation tags like S1, S2 and anchor tags like P1, T1
             if re.match(r"^[SPT]\d+(?:\.R\d+\.C\d+)?$", name):
                 continue
             if name not in found:
@@ -466,7 +558,6 @@ def extract_template_placeholders(docx_path: Path) -> list[str]:
 
 
 def _replace_placeholders_in_paragraph(p: Any, values: dict[str, str]) -> None:
-    """Replaces {{var}} and [var] even when Word split the placeholder across multiple runs."""
     full_text = "".join(r.text for r in p.runs)
     if not full_text:
         return
@@ -479,7 +570,6 @@ def _replace_placeholders_in_paragraph(p: Any, values: dict[str, str]) -> None:
     if new_text == full_text:
         return
 
-    # Preserve first run's style on the consolidated text while clearing trailing runs
     if p.runs:
         p.runs[0].text = new_text
         for r in p.runs[1:]:
@@ -494,16 +584,15 @@ def _append_markdown_to_doc(doc: docx.Document, markdown_body: str) -> None:
         if not s:
             continue
         if s.startswith("### "):
-            doc.add_heading(s[4:].strip(), level=3)
+            _safe_add_heading(doc, s[4:].strip(), level=3)
         elif s.startswith("## "):
-            doc.add_heading(s[3:].strip(), level=2)
+            _safe_add_heading(doc, s[3:].strip(), level=2)
         elif s.startswith("# "):
-            doc.add_heading(s[2:].strip(), level=1)
+            _safe_add_heading(doc, s[2:].strip(), level=1)
         elif s.startswith("- ") or s.startswith("* "):
-            doc.add_paragraph(s[2:].strip(), style="List Bullet")
+            _safe_add_bullet(doc, s[2:].strip())
         else:
             p = doc.add_paragraph()
-            # Handle inline **bold** segments cleanly
             parts = re.split(r"(\*\*[^*]+\*\*)", s)
             for part in parts:
                 if part.startswith("**") and part.endswith("**") and len(part) > 4:
@@ -526,32 +615,31 @@ def generate_from_template_docx(
         template_path is not None
         and Path(template_path).exists()
         and Path(template_path).suffix.lower() == ".docx"
-        and values
     ):
         doc = docx.Document(str(template_path))
-        for p in doc.paragraphs:
-            _replace_placeholders_in_paragraph(p, values)
-        for tbl in doc.tables:
-            for row in tbl.rows:
-                for cell in row.cells:
-                    for p in cell.paragraphs:
-                        _replace_placeholders_in_paragraph(p, values)
-        if body_markdown:
+        if values:
+            for p in doc.paragraphs:
+                _replace_placeholders_in_paragraph(p, values)
+            for tbl in doc.tables:
+                for row in tbl.rows:
+                    for cell in row.cells:
+                        for p in cell.paragraphs:
+                            _replace_placeholders_in_paragraph(p, values)
+        if body_markdown and body_markdown.strip():
             doc.add_page_break()
-            doc.add_heading("Дополнительные положения и комментарии", level=2)
+            _safe_add_heading(doc, "Дополнительные положения и комментарии", level=2)
             _append_markdown_to_doc(doc, body_markdown)
         doc.save(str(output_path))
         return output_path
 
-    # Build a clean formatted Russian legal .docx from adapted Markdown
     doc = docx.Document()
     normal_style = doc.styles["Normal"]
     normal_style.font.name = "Times New Roman"
     normal_style.font.size = Pt(12)
-    if body_markdown:
+    if body_markdown and body_markdown.strip():
         _append_markdown_to_doc(doc, body_markdown)
     elif values:
-        doc.add_heading("Подготовленный документ", level=1)
+        _safe_add_heading(doc, "Подготовленный документ", level=1)
         for k, v in values.items():
             doc.add_paragraph(f"{k}: {v}")
     doc.save(str(output_path))
@@ -573,7 +661,7 @@ def export_report_docx(
     normal.font.name = "Calibri"
     normal.font.size = Pt(11)
 
-    h = doc.add_heading(title, level=0)
+    h = _safe_add_heading(doc, title, level=0)
     if h.runs:
         h.runs[0].font.color.rgb = RGBColor(0x1E, 0x29, 0x3B)
 
@@ -591,10 +679,10 @@ def export_report_docx(
         headers = tbl_spec.get("headers") or []
         rows = tbl_spec.get("rows") or []
         if tbl_title:
-            doc.add_heading(str(tbl_title), level=2)
+            _safe_add_heading(doc, str(tbl_title), level=2)
         if headers:
             t = doc.add_table(rows=1, cols=len(headers))
-            t.style = "Table Grid"
+            _safe_set_table_grid(doc, t)
             for i, col in enumerate(headers):
                 t.rows[0].cells[i].text = str(col)
             for r in rows:
@@ -603,9 +691,9 @@ def export_report_docx(
                     rc[i].text = str(r[i])
 
     if citations:
-        doc.add_heading("Источники и цитаты", level=1)
+        _safe_add_heading(doc, "Источники и цитаты", level=1)
         ct = doc.add_table(rows=1, cols=4)
-        ct.style = "Table Grid"
+        _safe_set_table_grid(doc, ct)
         for i, label in enumerate(["ID", "Источник и локатор", "Цитата", "Ссылка / статус"]):
             ct.rows[0].cells[i].text = label
         for c in citations:

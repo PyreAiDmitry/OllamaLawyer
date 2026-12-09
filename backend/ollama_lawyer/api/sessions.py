@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
@@ -45,7 +46,13 @@ def rename_session(session_id: str, body: SessionRenameRequest, request: Request
 
 @router.delete("/{session_id}")
 def delete_session(session_id: str, request: Request) -> dict[str, Any]:
-    ok = request.app.state.repo.delete_session(session_id)
+    repo = request.app.state.repo
+    session_docs = repo.list_documents(session_id=session_id)
+    ok = repo.delete_session(session_id)
     if not ok:
         raise HTTPException(status_code=404, detail="Сессия не найдена.")
+    for doc in session_docs:
+        orig = doc.get("original_path")
+        if orig and doc.get("folder_id") is None:
+            Path(orig).unlink(missing_ok=True)
     return {"deleted": True, "id": session_id}

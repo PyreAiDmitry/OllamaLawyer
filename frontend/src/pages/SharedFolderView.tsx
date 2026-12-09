@@ -26,6 +26,7 @@ interface SharedPayload {
 export const SharedFolderView: React.FC<Props> = ({ token }) => {
   const [data, setData] = useState<SharedPayload | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [qaError, setQaError] = useState<string | null>(null);
   const [selectedDocText, setSelectedDocText] = useState<{ title: string; chunks: Array<{ locator: string; content: string }> } | null>(null);
   const [question, setQuestion] = useState("");
   const [answer, setAnswer] = useState("");
@@ -58,25 +59,33 @@ export const SharedFolderView: React.FC<Props> = ({ token }) => {
   const askGuest = async () => {
     if (!question.trim()) return;
     setAsking(true);
+    setQaError(null);
     setAnswer("");
     let acc = "";
-    await streamSSE(
-      `/api/shared/${encodeURIComponent(token)}/qa`,
-      { question: question.trim() },
-      {
-        onEvent: (ev, d) => {
-          if (ev === "token") {
-            acc += String(d.text || "");
-            setAnswer(acc);
-          } else if (ev === "verification") {
-            setCitations((d.citations as CitationItem[]) || []);
-            setUnverified((d.unverified_claims as UnverifiedClaim[]) || []);
-          }
-        },
-        onError: (e) => setError(e),
-      }
-    );
-    setAsking(false);
+    try {
+      await streamSSE(
+        `/api/shared/${encodeURIComponent(token)}/qa`,
+        { question: question.trim() },
+        {
+          onEvent: (ev, d) => {
+            if (ev === "token") {
+              acc += String(d.text || "");
+              setAnswer(acc);
+            } else if (ev === "verification") {
+              setCitations((d.citations as CitationItem[]) || []);
+              setUnverified((d.unverified_claims as UnverifiedClaim[]) || []);
+            } else if (ev === "error") {
+              setQaError(String(d.message || "Не удалось получить ответ."));
+            }
+          },
+          onError: (e) => setQaError(e),
+        }
+      );
+    } catch (e) {
+      setQaError((e as Error).message || "Не удалось выполнить запрос.");
+    } finally {
+      setAsking(false);
+    }
   };
 
   if (error) {
@@ -92,7 +101,7 @@ export const SharedFolderView: React.FC<Props> = ({ token }) => {
   }
 
   return (
-    <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) 340px", minHeight: "100vh" }}>
+    <div className="shared-shell">
       <main style={{ padding: "22px 28px", display: "flex", flexDirection: "column", gap: 16 }}>
         <div className="alert-banner alert-ok">
           <Lock size={15} />
@@ -184,6 +193,11 @@ export const SharedFolderView: React.FC<Props> = ({ token }) => {
                 <Send size={14} /> {asking ? "Ищу…" : "Спросить"}
               </button>
             </div>
+            {qaError && (
+              <div className="alert-banner alert-danger" style={{ marginTop: 10 }}>
+                {qaError}
+              </div>
+            )}
             {answer && (
               <div style={{ marginTop: 14 }}>
                 <MarkdownWithCitations

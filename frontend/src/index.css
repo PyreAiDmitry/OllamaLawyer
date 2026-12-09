@@ -142,6 +142,24 @@ textarea {
   }
 }
 
+.shared-shell {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 340px;
+  min-height: 100vh;
+}
+
+@media (max-width: 960px) {
+  .shared-shell {
+    grid-template-columns: 1fr;
+  }
+  .shared-shell .citation-panel-aside {
+    display: flex;
+    height: auto;
+    border-inline-start: none;
+    border-block-start: 1px solid var(--border-hairline);
+  }
+}
+
 /* Sidebar */
 .sidebar-nav {
   display: flex;

@@ -219,6 +219,10 @@ export const App: React.FC = () => {
               serverPort={settingsPayload?.port || 8000}
               lanEnabled={Boolean(settingsPayload?.settings.lan_enabled)}
               onFoldersChanged={() => void refreshAll()}
+              onFolderDeleted={() => {
+                setActiveNav({ kind: "mode", mode: "legal_position" });
+                void refreshAll();
+              }}
               onCitationsUpdate={(c, u, q) => {
                 setCitations(c);
                 setUnverifiedClaims(u);

@@ -3,17 +3,59 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from typing import Any, AsyncIterator
+import signal
+from typing import Any, AsyncIterator, Literal
+from urllib.parse import urlparse
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ollama_lawyer.config import MODEL_PRESETS
 from ollama_lawyer.services.ollama_client import OllamaConnectionError
 from ollama_lawyer.services.security import OfflineBlockedError, discover_lan_ipv4_addresses
 
 router = APIRouter(tags=["settings_and_models"])
+
+
+def _validate_http_url(value: str | None, *, allow_empty: bool = False) -> str | None:
+    if value is None:
+        return None
+    trimmed = value.strip()
+    if not trimmed:
+        if allow_empty:
+            return ""
+        raise ValueError("URL не может быть пустым.")
+    parsed = urlparse(trimmed)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("Разрешены только корректные URL со схемой http:// или https://.")
+    return trimmed.rstrip("/")
+
+
+class SettingsPatchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    active_preset: str | None = Field(default=None, min_length=1, max_length=64)
+    default_model: str | None = Field(default=None, min_length=1, max_length=200)
+    embedding_model: str | None = Field(default=None, min_length=1, max_length=200)
+    vision_model: str | None = Field(default=None, min_length=1, max_length=200)
+    whisper_model: str | None = Field(default=None, min_length=1, max_length=64)
+    whisper_device: Literal["cpu", "cuda", "auto"] | None = None
+    default_num_ctx: int | None = Field(default=None, ge=1024, le=131072)
+    offline_mode: bool | None = None
+    lan_enabled: bool | None = None
+    ollama_url: str | None = None
+    searxng_url: str | None = None
+
+    @field_validator("ollama_url")
+    @classmethod
+    def _check_ollama_url(cls, v: str | None) -> str | None:
+        return _validate_http_url(v, allow_empty=False)
+
+    @field_validator("searxng_url")
+    @classmethod
+    def _check_searxng_url(cls, v: str | None) -> str | None:
+        return _validate_http_url(v, allow_empty=True)
 
 
 class ModelPullRequest(BaseModel):
@@ -39,8 +81,9 @@ def get_settings(request: Request) -> dict[str, Any]:
 
 
 @router.patch("/api/settings")
-def patch_settings(patch: dict[str, Any], request: Request) -> dict[str, Any]:
+def patch_settings(body: SettingsPatchRequest, request: Request) -> dict[str, Any]:
     repo = request.app.state.repo
+    patch = body.model_dump(exclude_none=True)
     if "active_preset" in patch and patch["active_preset"] in MODEL_PRESETS:
         preset = MODEL_PRESETS[patch["active_preset"]]
         patch.setdefault("default_model", preset["model"])
@@ -74,13 +117,19 @@ def get_lan_ips(request: Request) -> dict[str, Any]:
 
 @router.post("/api/settings/restart")
 async def request_supervisor_restart(request: Request) -> dict[str, Any]:
-    """Signals start.bat / start.sh supervisor (exit code 42) to rebind 127.0.0.1 <-> 0.0.0.0."""
-    async def _delayed_exit() -> None:
-        await asyncio.sleep(0.4)
-        os._exit(42)
-
+    """Gracefully stops Uvicorn so lifespan & SQLite WAL flush before exiting with code 42 for supervisor rebind."""
     if os.environ.get("OLLAMA_LAWYER_SUPERVISED") == "1":
-        asyncio.create_task(_delayed_exit())
+        request.app.state.restart_requested = True
+        server = getattr(request.app.state, "uvicorn_server", None)
+
+        async def _graceful_shutdown() -> None:
+            await asyncio.sleep(0.25)
+            if server is not None:
+                server.should_exit = True
+            else:
+                os.kill(os.getpid(), signal.SIGTERM)
+
+        asyncio.create_task(_graceful_shutdown())
         return {"restarting": True, "exit_code": 42}
     return {
         "restarting": False,

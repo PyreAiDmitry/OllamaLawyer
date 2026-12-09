@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any, AsyncIterator
 
@@ -148,7 +149,11 @@ async def run_ad_compliance(
                 if ext in (".jpg", ".jpeg", ".png", ".webp"):
                     image_bytes_batch.append(orig.read_bytes())
                 elif ext in (".mp4", ".mov"):
-                    frames = default_extract_video_keyframes(orig, max_frames=min(4, runner.config.max_video_keyframes))
+                    frames = await asyncio.to_thread(
+                        default_extract_video_keyframes,
+                        orig,
+                        min(4, runner.config.max_video_keyframes),
+                    )
                     image_bytes_batch.extend(fb for _, fb in frames)
 
         if use_vision and image_bytes_batch:
@@ -199,6 +204,7 @@ async def run_ad_compliance(
         user_prompt=prompt,
         title=title or f"Проверка рекламы ({category})",
         folder_ids=folder_ids,
+        document_ids=document_ids,
         session_id=session_id,
         model_override=model_override,
         web_search_enabled=web_search_enabled,

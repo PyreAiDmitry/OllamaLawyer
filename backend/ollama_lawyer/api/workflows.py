@@ -93,6 +93,7 @@ async def run_workflow(mode: str, body: WorkflowRunRequest, request: Request):
             runner,
             prompt=body.prompt,
             folder_ids=body.folder_ids,
+            document_ids=body.document_ids,
             session_id=body.session_id,
             model_override=body.model_override,
             web_search_enabled=body.web_search_enabled,
@@ -118,6 +119,7 @@ async def run_workflow(mode: str, body: WorkflowRunRequest, request: Request):
             template_document_id=body.template_document_id,
             placeholder_values=body.placeholder_values,
             folder_ids=body.folder_ids,
+            document_ids=body.document_ids,
             session_id=body.session_id,
             model_override=body.model_override,
             web_search_enabled=body.web_search_enabled,
@@ -128,6 +130,7 @@ async def run_workflow(mode: str, body: WorkflowRunRequest, request: Request):
             runner,
             prompt=body.prompt,
             folder_ids=body.folder_ids,
+            document_ids=body.document_ids,
             session_id=body.session_id,
             court_type=body.court_type,
             year_from=body.year_from,
@@ -157,6 +160,7 @@ async def run_workflow(mode: str, body: WorkflowRunRequest, request: Request):
             runner,
             prompt=body.prompt or "Разбери материалы дела: ключевые условия, сроки, риски и шаги для переговоров.",
             folder_ids=body.folder_ids,
+            document_ids=body.document_ids,
             session_id=body.session_id,
             model_override=body.model_override,
             web_search_enabled=body.web_search_enabled,
@@ -244,6 +248,31 @@ def upload_standalone_adhoc(
         original_path=str(saved_path),
         status="queued",
         metadata={"html_mode": html_mode},
+    )
+    worker.enqueue_document(doc["id"])
+    return doc
+
+
+@router.post("/sessions/adhoc-url")
+def attach_standalone_adhoc_url(body: AttachUrlRequest, request: Request) -> dict[str, Any]:
+    """Attaches a web or video URL before a session is started; bound to the new session on workflow run."""
+    repo = request.app.state.repo
+    worker = request.app.state.worker
+    if repo.get_settings().get("offline_mode"):
+        raise HTTPException(status_code=403, detail="Режим «Только офлайн» включён.")
+    try:
+        clean_url = validate_public_url(body.url)
+    except SSRFError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    doc = repo.create_document(
+        folder_id=None,
+        session_id=None,
+        title=clean_url,
+        source_type=body.source_type if body.source_type in ("web_url", "video_url") else "web_url",
+        mime_type="text/html" if body.source_type == "web_url" else "video/url",
+        source_url=clean_url,
+        status="queued",
+        metadata={"html_mode": body.html_mode, "video_mode": body.video_mode},
     )
     worker.enqueue_document(doc["id"])
     return doc

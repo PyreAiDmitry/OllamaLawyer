@@ -7,11 +7,25 @@ from ollama_lawyer.services.security import sanitize_search_query
 from ollama_lawyer.workflows.base import SSEEvent, WorkflowRunner
 
 
+def _reconstruct_without_overlap(chunks: list[dict[str, Any]]) -> str:
+    """Rebuilds full document text from chunks while stripping overlap prefixes so V1/V2 diffs stay exact."""
+    parts: list[str] = []
+    for idx, ch in enumerate(chunks):
+        content = str(ch.get("content") or "")
+        ov = int((ch.get("metadata") or {}).get("overlap_prefix_len") or 0)
+        if idx > 0 and ov > 0 and ov < len(content):
+            content = content[ov:].lstrip("\n")
+        if content:
+            parts.append(content)
+    return "\n\n".join(parts)
+
+
 async def run_case_analysis(
     runner: WorkflowRunner,
     *,
     prompt: str,
     folder_ids: list[str] | None = None,
+    document_ids: list[str] | None = None,
     session_id: str | None = None,
     model_override: str | None = None,
     web_search_enabled: bool = True,
@@ -24,11 +38,12 @@ async def run_case_analysis(
         user_prompt=prompt,
         title=title or f"Разбор дела: {prompt[:45]}",
         folder_ids=folder_ids,
+        document_ids=document_ids,
         session_id=session_id,
         model_override=model_override,
         web_search_enabled=web_search_enabled,
         web_query_hints=[f"{base_q} риски обязательства ГК РФ"],
-        request_payload={"prompt": prompt, "folder_ids": folder_ids or []},
+        request_payload={"prompt": prompt, "folder_ids": folder_ids or [], "document_ids": document_ids or []},
     ):
         yield ev
 
@@ -53,8 +68,8 @@ async def run_revision_diff(
 
     chunks1 = runner.repo.list_chunks(document_id=doc_v1_id)
     chunks2 = runner.repo.list_chunks(document_id=doc_v2_id)
-    text1 = "\n\n".join(c["content"] for c in chunks1)
-    text2 = "\n\n".join(c["content"] for c in chunks2)
+    text1 = _reconstruct_without_overlap(chunks1)
+    text2 = _reconstruct_without_overlap(chunks2)
 
     ocr_warn = bool((doc1.get("metadata") or {}).get("ocr_pages")) or bool(
         (doc2.get("metadata") or {}).get("ocr_pages")

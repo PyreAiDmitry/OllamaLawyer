@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-import shutil
+import re
 import uuid
 import zipfile
 from pathlib import Path
@@ -10,8 +10,18 @@ from typing import Any, AsyncIterator
 from ollama_lawyer.config import AppConfig
 from ollama_lawyer.db.repositories import Repository
 from ollama_lawyer.ingestion.worker import IngestionWorker
-from ollama_lawyer.services.security import validate_zip_members
+from ollama_lawyer.services.security import UnsafeArchiveError, validate_zip_members
 from ollama_lawyer.workflows.base import SSEEvent, WorkflowRunner
+
+
+def _sanitize_archive_filename(title: str, orig: Path) -> str:
+    raw = Path(title).name or orig.name
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", raw).strip(" .")
+    if not cleaned:
+        cleaned = orig.name
+    if orig.suffix and not cleaned.lower().endswith(orig.suffix.lower()):
+        cleaned = f"{cleaned}{orig.suffix}"
+    return cleaned[:140]
 
 
 async def run_smart_folder_qa(
@@ -84,7 +94,7 @@ def export_smart_folder_package(
             arc_name = None
             orig = Path(doc["original_path"]) if doc.get("original_path") else None
             if doc["source_type"] == "file" and orig and orig.exists():
-                safe_name = Path(doc["title"]).name or orig.name
+                safe_name = _sanitize_archive_filename(doc["title"], orig)
                 arc_name = f"files/{idx:03d}_{safe_name}"
                 zf.write(orig, arcname=arc_name)
             manifest_docs.append(
@@ -120,13 +130,14 @@ def import_smart_folder_package(
     config: AppConfig,
     zip_path: Path,
 ) -> dict[str, Any]:
-    """Safely validates (.olawpkg.zip Zip-Slip & size caps), imports folder/files, and enqueues local re-indexing."""
+    """Safely validates (.olawpkg.zip Zip-Slip & streamed size caps), imports folder/files, and enqueues local re-indexing."""
     config.ensure_dirs()
+    max_bytes = config.max_zip_uncompressed_mb * 1024 * 1024
     with zipfile.ZipFile(zip_path, "r") as zf:
         validate_zip_members(
             zf,
             max_files=config.max_zip_files,
-            max_uncompressed_bytes=config.max_zip_uncompressed_mb * 1024 * 1024,
+            max_uncompressed_bytes=max_bytes,
         )
         if "manifest.json" not in zf.namelist():
             raise ValueError("Архив не содержит manifest.json (.olawpkg.zip).")
@@ -141,29 +152,47 @@ def import_smart_folder_package(
         )
 
         imported_docs: list[dict[str, Any]] = []
-        for entry in manifest.get("documents") or []:
-            arc_file = entry.get("archive_file")
-            saved_path: str | None = None
-            if arc_file and arc_file in zf.namelist():
-                safe_base = Path(arc_file).name
-                dest = config.files_dir / f"{uuid.uuid4().hex[:12]}_{safe_base}"
-                with zf.open(arc_file, "r") as src_stream, open(dest, "wb") as dst_stream:
-                    shutil.copyfileobj(src_stream, dst_stream)
-                saved_path = str(dest)
+        total_written = 0
+        written_files: list[Path] = []
+        try:
+            for entry in manifest.get("documents") or []:
+                arc_file = entry.get("archive_file")
+                saved_path: str | None = None
+                if arc_file and arc_file in zf.namelist():
+                    safe_base = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", Path(arc_file).name).strip(" .") or "file.bin"
+                    dest = config.files_dir / f"{uuid.uuid4().hex[:12]}_{safe_base}"
+                    written_files.append(dest)
+                    with zf.open(arc_file, "r") as src_stream, open(dest, "wb") as dst_stream:
+                        while True:
+                            chunk = src_stream.read(65536)
+                            if not chunk:
+                                break
+                            total_written += len(chunk)
+                            if total_written > max_bytes:
+                                raise UnsafeArchiveError(
+                                    f"Фактический объём распакованного архива превышает лимит {config.max_zip_uncompressed_mb} МБ."
+                                )
+                            dst_stream.write(chunk)
+                    saved_path = str(dest)
 
-            doc = repo.create_document(
-                folder_id=folder["id"],
-                session_id=None,
-                title=str(entry.get("title") or "Документ"),
-                source_type=str(entry.get("source_type") or "file"),
-                mime_type=str(entry.get("mime_type") or "application/octet-stream"),
-                original_path=saved_path,
-                source_url=entry.get("source_url"),
-                is_template=bool(entry.get("is_template", False)),
-                status="queued",
-                metadata=entry.get("metadata") or {},
-            )
-            worker.enqueue_document(doc["id"])
-            imported_docs.append(doc)
+                doc = repo.create_document(
+                    folder_id=folder["id"],
+                    session_id=None,
+                    title=str(entry.get("title") or "Документ"),
+                    source_type=str(entry.get("source_type") or "file"),
+                    mime_type=str(entry.get("mime_type") or "application/octet-stream"),
+                    original_path=saved_path,
+                    source_url=entry.get("source_url"),
+                    is_template=bool(entry.get("is_template", False)),
+                    status="queued",
+                    metadata=entry.get("metadata") or {},
+                )
+                worker.enqueue_document(doc["id"])
+                imported_docs.append(doc)
+        except Exception:
+            for f in written_files:
+                f.unlink(missing_ok=True)
+            repo.delete_folder(folder["id"])
+            raise
 
     return {"folder": folder, "documents": imported_docs}

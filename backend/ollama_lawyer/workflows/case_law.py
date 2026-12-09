@@ -18,6 +18,7 @@ async def run_case_law(
     *,
     prompt: str,
     folder_ids: list[str] | None = None,
+    document_ids: list[str] | None = None,
     session_id: str | None = None,
     court_type: str = "any",
     year_from: int | None = None,
@@ -72,6 +73,7 @@ async def run_case_law(
         user_prompt=prompt,
         title=title or f"Судебная практика: {prompt[:50]}",
         folder_ids=folder_ids,
+        document_ids=document_ids,
         session_id=session_id,
         model_override=model_override,
         web_search_enabled=web_search_enabled,
@@ -83,6 +85,7 @@ async def run_case_law(
             "court_type": court_type,
             "year_from": year_from,
             "region": region,
+            "document_ids": document_ids or [],
         },
         structured_postprocess=_enrich_cases,
     ):

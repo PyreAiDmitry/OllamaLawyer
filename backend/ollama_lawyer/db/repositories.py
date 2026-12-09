@@ -290,6 +290,30 @@ class Repository:
             updated = conn.execute("SELECT * FROM documents WHERE id = ?", (document_id,)).fetchone()
         return self._doc_row(updated)
 
+    def attach_documents_to_session(self, document_ids: list[str], session_id: str) -> int:
+        """Binds unattached ad-hoc documents (folder_id IS NULL AND session_id IS NULL) and their chunks to a session."""
+        if not document_ids or not session_id:
+            return 0
+        placeholders = ",".join("?" for _ in document_ids)
+        with self.db.transaction() as conn:
+            cur = conn.execute(
+                f"""
+                UPDATE documents
+                SET session_id = ?
+                WHERE id IN ({placeholders}) AND folder_id IS NULL AND session_id IS NULL
+                """,
+                [session_id, *document_ids],
+            )
+            conn.execute(
+                f"""
+                UPDATE document_chunks
+                SET session_id = ?
+                WHERE document_id IN ({placeholders}) AND folder_id IS NULL AND session_id IS NULL
+                """,
+                [session_id, *document_ids],
+            )
+        return int(cur.rowcount)
+
     def delete_document(self, document_id: str) -> dict[str, Any] | None:
         doc = self.get_document(document_id)
         if not doc:

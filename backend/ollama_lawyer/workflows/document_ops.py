@@ -55,7 +55,9 @@ async def run_document_review(
         return
 
     settings = runner.repo.get_settings()
+    offline_mode = bool(settings.get("offline_mode", False))
     model_name = model_override or str(settings.get("default_model", runner.config.default_model))
+    embedding_model = str(settings.get("embedding_model", runner.config.embedding_model))
     num_ctx = int(settings.get("default_num_ctx", runner.config.default_num_ctx))
     # Reserve half of num_ctx for prompt/sources/output (~3 chars per Russian token)
     budget = section_char_budget or max(3000, int(num_ctx * 1.3))
@@ -68,15 +70,16 @@ async def run_document_review(
         yield SSEEvent(event="error", data={"message": "Не удалось извлечь текст документа для проверки."})
         return
 
+    active_folder_ids = folder_ids if folder_ids is not None else ([doc["folder_id"]] if doc.get("folder_id") else [])
     sess = (
         runner.repo.get_session(session_id)
         if session_id and runner.repo.get_session(session_id)
         else runner.repo.create_session(
             mode="doc_review",
             title=title or f"Проверка: {doc['title']}",
-            folder_ids=folder_ids or ([doc["folder_id"]] if doc.get("folder_id") else []),
+            folder_ids=active_folder_ids,
             model_name=model_name,
-            web_search_enabled=web_search_enabled,
+            web_search_enabled=web_search_enabled and not offline_mode,
         )
     )
     assert sess is not None
@@ -85,12 +88,14 @@ async def run_document_review(
         sid,
         role="user",
         content_markdown=f"Проверить документ «{doc['title']}»: {instructions}",
-        request_payload={"document_id": document_id, "instructions": instructions},
+        request_payload={"document_id": document_id, "instructions": instructions, "folder_ids": active_folder_ids},
         model_name=model_name,
     )
 
     cancel_event = runner.register_cancel(sid)
     try:
+        from ollama_lawyer.services.security import OfflineBlockedError, sanitize_search_query
+
         groups = _group_blocks_for_map_reduce(blocks, budget)
         builtin_refs = get_builtin_references("doc_review")
         extra_sources: list[dict[str, Any]] = [
@@ -117,7 +122,54 @@ async def run_document_review(
                 }
             )
 
-        registry = runner.build_source_registry(builtin_refs=builtin_refs, extra_sources=extra_sources)
+        # Include Smart Folder notes and RAG context from selected folders (I5)
+        for fid in active_folder_ids:
+            folder = runner.repo.get_folder(fid)
+            if folder and (folder.get("notes_markdown") or "").strip():
+                extra_sources.append(
+                    {
+                        "title": f"Заметки папки «{folder['name']}»",
+                        "locator": "notes.md",
+                        "quote": folder["notes_markdown"].strip()[:1400],
+                        "origin": "local_doc",
+                        "document_id": None,
+                        "url": None,
+                    }
+                )
+
+        rag_result = None
+        if active_folder_ids:
+            rag_result = await runner.retriever.search(
+                f"{doc['title']} {instructions}",
+                folder_ids=active_folder_ids,
+                top_k=5,
+                embedding_model=embedding_model,
+            )
+
+        web_results = []
+        executed_queries: list[str] = []
+        if web_search_enabled and not offline_mode:
+            yield SSEEvent(
+                event="status",
+                data={"stage": "web_search", "message": "Проверяю актуальные нормы ГК РФ для договора…", "session_id": sid},
+            )
+            try:
+                web_q = sanitize_search_query(f"{doc['title']} {instructions}", max_chars=110)
+                web_results, executed_queries = await runner.searcher.search_legal(
+                    [f"{web_q} ГК РФ договор"],
+                    offline_mode=offline_mode,
+                    prefer_court_domains=False,
+                    max_results=4,
+                )
+            except OfflineBlockedError:
+                web_results, executed_queries = [], []
+
+        registry = runner.build_source_registry(
+            rag_result=rag_result,
+            web_results=web_results,
+            builtin_refs=builtin_refs,
+            extra_sources=extra_sources,
+        )
         sources_txt = runner.format_sources_for_prompt(registry)
 
         all_markdown_parts: list[str] = []
@@ -177,9 +229,10 @@ async def run_document_review(
                     continue
                 seen_edit_keys.add(dedup_key)
                 edit_counter += 1
+                # Always assign strictly unique sequential IDs so map-reduce sections never collide (I6)
                 all_edits.append(
                     RedlineEdit(
-                        id=str(raw_edit.get("id") or f"E{edit_counter}"),
+                        id=f"E{edit_counter}",
                         anchor_id=anchor_str,
                         target_quote=quote_str,
                         replacement_text=str(raw_edit.get("replacement_text") or ""),
@@ -217,8 +270,8 @@ async def run_document_review(
             "citations": citations_out,
             "unverified_claims": report.unverified_claims,
             "grounded_ratio": report.grounded_ratio,
-            "web_queries": [],
-            "reindex_required": False,
+            "web_queries": executed_queries,
+            "reindex_required": bool(rag_result and rag_result.reindex_required),
         }
         yield SSEEvent(event="verification", data=verification_dict)
 
@@ -229,6 +282,7 @@ async def run_document_review(
             structured_result=structured,
             citations=citations_out,
             verification=verification_dict,
+            web_queries=executed_queries,
             model_name=model_name,
         )
         yield SSEEvent(
@@ -293,6 +347,7 @@ async def run_document_draft(
     template_document_id: str | None = None,
     placeholder_values: dict[str, str] | None = None,
     folder_ids: list[str] | None = None,
+    document_ids: list[str] | None = None,
     session_id: str | None = None,
     model_override: str | None = None,
     web_search_enabled: bool = False,
@@ -354,6 +409,7 @@ async def run_document_draft(
         user_prompt=instructions,
         title=title or f"Подготовка документа: {(tpl_doc['title'] if tpl_doc else instructions[:40])}",
         folder_ids=folder_ids or ([tpl_doc["folder_id"]] if tpl_doc and tpl_doc.get("folder_id") else []),
+        document_ids=document_ids,
         session_id=session_id,
         model_override=model_override,
         web_search_enabled=web_search_enabled,
@@ -363,6 +419,7 @@ async def run_document_draft(
             "instructions": instructions,
             "template_document_id": template_document_id,
             "placeholder_values": placeholder_values or {},
+            "document_ids": document_ids or [],
         },
         structured_postprocess=_postprocess,
     ):
@@ -372,7 +429,8 @@ async def run_document_draft(
             clean_body, _ = parse_resilient_structured_output("".join(collected_md))
             merged = generated_holder.get("merged_values") or {}
             if tpl_path and tpl_path.exists() and tpl_path.suffix.lower() == ".docx" and placeholders:
-                generate_from_template_docx(tpl_path, merged, None, out_path)
+                # If LLM returned broken/empty JSON values, include clean_body alongside template so .docx is never blank (I1)
+                generate_from_template_docx(tpl_path, merged, clean_body if not merged else None, out_path)
             else:
                 generate_from_template_docx(None, merged, clean_body, out_path)
         yield ev
@@ -380,4 +438,7 @@ async def run_document_draft(
     # If the model emitted no JSON block (non-placeholder adaptive draft), still create the .docx
     if not out_path.exists() and collected_md:
         clean_body, _ = parse_resilient_structured_output("".join(collected_md))
-        generate_from_template_docx(None, placeholder_values or {}, clean_body, out_path)
+        if tpl_path and tpl_path.exists() and tpl_path.suffix.lower() == ".docx" and placeholders:
+            generate_from_template_docx(tpl_path, placeholder_values or {}, clean_body, out_path)
+        else:
+            generate_from_template_docx(None, placeholder_values or {}, clean_body, out_path)

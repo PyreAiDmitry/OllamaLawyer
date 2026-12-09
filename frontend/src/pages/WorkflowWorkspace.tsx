@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import {
   Copy,
   Download,
+  ExternalLink,
   FolderPlus,
   Globe,
   Play,
@@ -128,11 +129,18 @@ export const WorkflowWorkspace: React.FC<Props> = ({
   const [exporting, setExporting] = useState(false);
   const [moveTargetFolder, setMoveTargetFolder] = useState("");
   const abortRef = useRef<AbortController | null>(null);
+  const liveSessionIdRef = useRef<string | null>(null);
 
   // Load existing session when clicked in history
   useEffect(() => {
     if (existingSession) {
       setSessionId(existingSession.id);
+      liveSessionIdRef.current = existingSession.id;
+      setSubTab(
+        existingSession.mode === "doc_draft" || existingSession.mode === "revision_diff"
+          ? "secondary"
+          : "primary"
+      );
       setMessages(existingSession.messages || []);
       setAdhocDocs(existingSession.documents || []);
       setSelectedFolderIds(existingSession.folder_ids || []);
@@ -148,6 +156,7 @@ export const WorkflowWorkspace: React.FC<Props> = ({
       }
     } else {
       setSessionId(null);
+      liveSessionIdRef.current = null;
       setMessages([]);
       setStreamingText("");
       setErrorMsg(null);
@@ -329,7 +338,11 @@ export const WorkflowWorkspace: React.FC<Props> = ({
         onEvent: (event, data) => {
           if (event === "status") {
             setStatusMessage(String(data.message || ""));
-            if (data.session_id) resolvedSessionId = String(data.session_id);
+            if (data.session_id) {
+              resolvedSessionId = String(data.session_id);
+              liveSessionIdRef.current = resolvedSessionId;
+              setSessionId(resolvedSessionId);
+            }
           } else if (event === "token") {
             liveText += String(data.text || "");
             setStreamingText(liveText);
@@ -347,6 +360,7 @@ export const WorkflowWorkspace: React.FC<Props> = ({
           } else if (event === "done") {
             if (data.session_id) {
               resolvedSessionId = String(data.session_id);
+              liveSessionIdRef.current = resolvedSessionId;
               setSessionId(resolvedSessionId);
             }
           }
@@ -389,9 +403,10 @@ export const WorkflowWorkspace: React.FC<Props> = ({
 
   const handleStop = async () => {
     abortRef.current?.abort();
-    if (sessionId) {
+    const targetSid = liveSessionIdRef.current || sessionId;
+    if (targetSid) {
       try {
-        await api.stopSession(sessionId);
+        await api.stopSession(targetSid);
       } catch {
         // ignore
       }
@@ -628,7 +643,30 @@ export const WorkflowWorkspace: React.FC<Props> = ({
           )}
 
           {/* Ad-hoc uploader */}
-          <FileUploader onUploadFiles={handleUploadAdhoc} compact offlineMode={offlineMode} />
+          <FileUploader
+            onUploadFiles={handleUploadAdhoc}
+            onAddUrl={async (url) => {
+              const doc = await api.attachAdhocUrl(
+                url,
+                "web_url",
+                liveSessionIdRef.current || sessionId,
+                modeTab === "ad_compliance" ? "ad_full" : "article"
+              );
+              setAdhocDocs((prev) => [doc, ...prev]);
+            }}
+            onAddVideoUrl={async (url) => {
+              const doc = await api.attachAdhocUrl(
+                url,
+                "video_url",
+                liveSessionIdRef.current || sessionId,
+                "article",
+                modeTab === "ad_compliance" ? "ad_frames" : "transcript"
+              );
+              setAdhocDocs((prev) => [doc, ...prev]);
+            }}
+            compact
+            offlineMode={offlineMode}
+          />
 
           {adhocDocs.length > 0 && (
             <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
@@ -779,6 +817,16 @@ export const WorkflowWorkspace: React.FC<Props> = ({
         const docV1 = sr?.doc_v1 as { title: string } | undefined;
         const docV2 = sr?.doc_v2 as { title: string } | undefined;
         const generatedDocxName = sr?.generated_docx_name as string | undefined;
+        const caseCards =
+          (sr?.cases as Array<{
+            case_number?: string;
+            court?: string;
+            date?: string;
+            holding?: string;
+            url?: string;
+            citations?: string[];
+            verification_status?: string;
+          }> | undefined) || [];
 
         return (
           <div
@@ -836,6 +884,75 @@ export const WorkflowWorkspace: React.FC<Props> = ({
                 onSelectCitation(id);
               }}
             />
+
+            {caseCards.length > 0 && (
+              <div style={{ marginTop: 14, display: "flex", flexDirection: "column", gap: 10 }}>
+                <h3 style={{ fontSize: 15 }}>Подобранные судебные акты ({caseCards.length})</h3>
+                {caseCards.map((c, idx) => (
+                  <div
+                    key={`${msg.id}-case-${idx}`}
+                    style={{
+                      padding: "12px 14px",
+                      border: "1px solid var(--border-hairline)",
+                      borderRadius: "var(--radius-sm)",
+                      background: "var(--bg-canvas)",
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                      <strong>{c.case_number || `Дело №${idx + 1}`}</strong>
+                      {c.verification_status && (
+                        <span
+                          className={`badge ${
+                            c.verification_status.includes("фрагмент") ? "badge-warn" : "badge-ok"
+                          }`}
+                        >
+                          {c.verification_status}
+                        </span>
+                      )}
+                    </div>
+                    {(c.court || c.date) && (
+                      <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 3 }}>
+                        {[c.court, c.date].filter(Boolean).join(" • ")}
+                      </div>
+                    )}
+                    {c.holding && (
+                      <p style={{ margin: "6px 0 0", fontSize: 13, color: "var(--text-secondary)" }}>
+                        {c.holding}
+                      </p>
+                    )}
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 8, flexWrap: "wrap" }}>
+                      {(c.citations || []).map((cid) => (
+                        <button
+                          key={cid}
+                          type="button"
+                          className={`cite-chip${activeCitationId === cid ? " active" : ""}`}
+                          onClick={() => {
+                            onCitationsUpdate(
+                              msg.citations || [],
+                              msg.verification?.unverified_claims || [],
+                              msg.web_queries || msg.verification?.web_queries || []
+                            );
+                            onSelectCitation(cid);
+                          }}
+                        >
+                          [{cid}]
+                        </button>
+                      ))}
+                      {c.url && (
+                        <a
+                          href={c.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 12.5 }}
+                        >
+                          <ExternalLink size={12} /> Открыть судебный акт
+                        </a>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
 
             {edits.length > 0 && (
               <RedlineChecklist

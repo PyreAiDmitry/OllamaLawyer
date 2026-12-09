@@ -71,6 +71,8 @@ def create_app(
     app.state.worker = worker
     app.state.runner = runner
     app.state.bound_host = bound_host
+    app.state.restart_requested = False
+    app.state.uvicorn_server = None
 
     # Strictly enforce loopback-only access for owner APIs & UI when LAN mode is active
     app.add_middleware(LoopbackGuardMiddleware)
@@ -113,6 +115,8 @@ def create_app(
 
 
 def main() -> None:
+    import sys
+
     cfg = AppConfig()
     cfg.ensure_dirs()
     db = Database(cfg.db_path)
@@ -122,7 +126,11 @@ def main() -> None:
     bind_host = "0.0.0.0" if settings.get("lan_enabled") else cfg.host
     app = create_app(config=cfg, bound_host=bind_host)
     print(f"OllamaLawyer запущен на http://{bind_host}:{cfg.port} (LAN={'ВКЛ' if bind_host == '0.0.0.0' else 'ВЫКЛ'})")
-    uvicorn.run(app, host=bind_host, port=cfg.port, log_level="info")
+    server = uvicorn.Server(uvicorn.Config(app, host=bind_host, port=cfg.port, log_level="info"))
+    app.state.uvicorn_server = server
+    server.run()
+    if app.state.restart_requested:
+        sys.exit(42)
 
 
 if __name__ == "__main__":

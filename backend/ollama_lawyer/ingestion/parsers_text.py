@@ -158,6 +158,8 @@ def _extract_docx_paragraph_effective_and_revisions(
 
 
 def parse_docx(path: Path) -> ParsedDocument:
+    import zipfile
+
     try:
         doc = docx.Document(str(path))
     except Exception as exc:
@@ -169,45 +171,102 @@ def parse_docx(path: Path) -> ParsedDocument:
 
     p_idx = 0
     t_idx = 0
-    body = doc.element.body
-    for child in body:
-        local = etree.QName(child).localname if isinstance(child.tag, str) else ""
-        if local == "p":
-            text, revs = _extract_docx_paragraph_effective_and_revisions(child)
-            existing_revisions.extend(revs)
-            if text:
-                p_idx += 1
-                segments.append(
-                    ParsedSegment(
-                        text=text,
-                        locator=f"абз. [P{p_idx}]",
-                        metadata={"anchor_id": f"P{p_idx}", "kind": "paragraph"},
+    sdt_idx = 0
+
+    def _walk_container(container: etree._Element, *, inside_sdt: bool = False) -> None:
+        nonlocal p_idx, t_idx, sdt_idx
+        for child in container:
+            local = etree.QName(child).localname if isinstance(child.tag, str) else ""
+            if local == "p":
+                text, revs = _extract_docx_paragraph_effective_and_revisions(child)
+                existing_revisions.extend(revs)
+                if text:
+                    if inside_sdt:
+                        sdt_idx += 1
+                        segments.append(
+                            ParsedSegment(
+                                text=text,
+                                locator=f"поле формы {sdt_idx}",
+                                metadata={"kind": "sdt_paragraph"},
+                            )
+                        )
+                    else:
+                        p_idx += 1
+                        segments.append(
+                            ParsedSegment(
+                                text=text,
+                                locator=f"абз. [P{p_idx}]",
+                                metadata={"anchor_id": f"P{p_idx}", "kind": "paragraph"},
+                            )
+                        )
+            elif local == "tbl":
+                t_idx += 1
+                rows_text: list[str] = []
+                for tr in child.findall(f"{{{W_NS}}}tr"):
+                    cells_out: list[str] = []
+                    for tc in tr.findall(f"{{{W_NS}}}tc"):
+                        cell_parts: list[str] = []
+                        for cp in tc.findall(f".//{{{W_NS}}}p"):
+                            ct, crevs = _extract_docx_paragraph_effective_and_revisions(cp)
+                            existing_revisions.extend(crevs)
+                            if ct:
+                                cell_parts.append(ct)
+                        cells_out.append(" ".join(cell_parts).strip())
+                    if any(cells_out):
+                        rows_text.append(" | ".join(cells_out))
+                if rows_text:
+                    segments.append(
+                        ParsedSegment(
+                            text="\n".join(rows_text),
+                            locator=f"Таблица {t_idx}",
+                            metadata={"anchor_id": f"T{t_idx}", "kind": "table"},
+                        )
                     )
-                )
-        elif local == "tbl":
-            t_idx += 1
-            rows_text: list[str] = []
-            for r_i, tr in enumerate(child.findall(f"{{{W_NS}}}tr"), start=1):
-                cells_out: list[str] = []
-                for c_i, tc in enumerate(tr.findall(f"{{{W_NS}}}tc"), start=1):
-                    cell_parts: list[str] = []
-                    for cp in tc.findall(f"{{{W_NS}}}p"):
-                        ct, crevs = _extract_docx_paragraph_effective_and_revisions(cp)
-                        existing_revisions.extend(crevs)
-                        if ct:
-                            cell_parts.append(ct)
-                    cell_text = " ".join(cell_parts).strip()
-                    cells_out.append(cell_text)
-                if any(cells_out):
-                    rows_text.append(" | ".join(cells_out))
-            if rows_text:
-                segments.append(
-                    ParsedSegment(
-                        text="\n".join(rows_text),
-                        locator=f"Таблица {t_idx}",
-                        metadata={"anchor_id": f"T{t_idx}", "kind": "table"},
-                    )
-                )
+            elif local == "sdt":
+                sdt_content = child.find(f"{{{W_NS}}}sdtContent")
+                if sdt_content is not None:
+                    _walk_container(sdt_content, inside_sdt=True)
+
+    _walk_container(doc.element.body, inside_sdt=False)
+
+    # Extract footnotes and endnotes directly from OOXML parts (legal caveats/rates often live there)
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            names = set(zf.namelist())
+            for part_name, tag_name, label_prefix in (
+                ("word/footnotes.xml", "footnote", "Сноска"),
+                ("word/endnotes.xml", "endnote", "Концевая сноска"),
+            ):
+                if part_name not in names:
+                    continue
+                root = etree.fromstring(zf.read(part_name))
+                for note_el in root.findall(f"{{{W_NS}}}{tag_name}"):
+                    note_type = note_el.get(f"{{{W_NS}}}type", "")
+                    if note_type in ("separator", "continuationSeparator", "continuationNotice"):
+                        continue
+                    fid = note_el.get(f"{{{W_NS}}}id", "")
+                    try:
+                        if fid and int(fid) <= 0:
+                            continue
+                    except ValueError:
+                        pass
+                    note_parts: list[str] = []
+                    for np in note_el.findall(f".//{{{W_NS}}}p"):
+                        nt, nrevs = _extract_docx_paragraph_effective_and_revisions(np)
+                        existing_revisions.extend(nrevs)
+                        if nt:
+                            note_parts.append(nt)
+                    note_text = "\n".join(note_parts).strip()
+                    if note_text:
+                        segments.append(
+                            ParsedSegment(
+                                text=note_text,
+                                locator=f"{label_prefix} {fid}".strip(),
+                                metadata={"kind": tag_name, "note_id": fid},
+                            )
+                        )
+    except Exception:
+        pass
 
     has_revs = len(existing_revisions) > 0
     if has_revs:
@@ -329,39 +388,52 @@ def _convert_via_libreoffice(path: Path, target_ext: str, out_dir: Path) -> Path
 def _convert_via_windows_com(path: Path, target_ext: str) -> Path | None:
     if sys.platform != "win32":
         return None
-    try:
-        import pythoncom  # type: ignore
-        import win32com.client  # type: ignore
-    except ImportError:
-        return None
-
     out_dir = Path(tempfile.mkdtemp(prefix="olaw_com_"))
     out_file = out_dir / f"{path.stem}.{target_ext}"
-    pythoncom.CoInitialize()
-    app = None
+    script = (
+        "import sys, pythoncom, win32com.client\n"
+        "src, dst, ext = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+        "pythoncom.CoInitialize()\n"
+        "app = None\n"
+        "try:\n"
+        "    if ext == 'docx':\n"
+        "        app = win32com.client.DispatchEx('Word.Application')\n"
+        "        app.Visible = False\n"
+        "        app.DisplayAlerts = 0\n"
+        "        doc = app.Documents.Open(src, ReadOnly=True, ConfirmConversions=False)\n"
+        "        doc.SaveAs2(dst, FileFormat=16)\n"
+        "        doc.Close(False)\n"
+        "    elif ext == 'pptx':\n"
+        "        app = win32com.client.DispatchEx('PowerPoint.Application')\n"
+        "        try:\n"
+        "            app.DisplayAlerts = 1\n"
+        "        except Exception:\n"
+        "            pass\n"
+        "        pres = app.Presentations.Open(src, ReadOnly=True, WithWindow=False)\n"
+        "        pres.SaveAs(dst, 24)\n"
+        "        pres.Close()\n"
+        "finally:\n"
+        "    if app is not None:\n"
+        "        try:\n"
+        "            app.Quit()\n"
+        "        except Exception:\n"
+        "            pass\n"
+        "    pythoncom.CoUninitialize()\n"
+    )
     try:
-        if target_ext == "docx":
-            app = win32com.client.DispatchEx("Word.Application")
-            app.Visible = False
-            app.DisplayAlerts = 0
-            doc = app.Documents.Open(str(path.resolve()), ReadOnly=True)
-            doc.SaveAs2(str(out_file), FileFormat=16)  # wdFormatXMLDocument
-            doc.Close(False)
-        elif target_ext == "pptx":
-            app = win32com.client.DispatchEx("PowerPoint.Application")
-            pres = app.Presentations.Open(str(path.resolve()), ReadOnly=True, WithWindow=False)
-            pres.SaveAs(str(out_file), 24)  # ppSaveAsOpenXMLPresentation
-            pres.Close()
-        return out_file if out_file.exists() else None
+        subprocess.run(
+            [sys.executable, "-c", script, str(path.resolve()), str(out_file), target_ext],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=60,
+        )
+        if out_file.exists():
+            return out_file
     except Exception:
-        return None
-    finally:
-        if app is not None:
-            try:
-                app.Quit()
-            except Exception:
-                pass
-        pythoncom.CoUninitialize()
+        pass
+    shutil.rmtree(out_dir, ignore_errors=True)
+    return None
 
 
 def _fallback_binary_text_extract(path: Path) -> str:

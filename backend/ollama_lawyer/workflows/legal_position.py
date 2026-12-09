@@ -11,6 +11,7 @@ async def run_legal_position(
     *,
     prompt: str,
     folder_ids: list[str] | None = None,
+    document_ids: list[str] | None = None,
     session_id: str | None = None,
     model_override: str | None = None,
     web_search_enabled: bool = True,
@@ -24,11 +25,12 @@ async def run_legal_position(
         user_prompt=prompt,
         title=title or f"Правовая позиция: {prompt[:50]}",
         folder_ids=folder_ids,
+        document_ids=document_ids,
         session_id=session_id,
         model_override=model_override,
         web_search_enabled=web_search_enabled,
         prefer_court_domains=True,
         web_query_hints=queries,
-        request_payload={"prompt": prompt, "folder_ids": folder_ids or []},
+        request_payload={"prompt": prompt, "folder_ids": folder_ids or [], "document_ids": document_ids or []},
     ):
         yield ev
