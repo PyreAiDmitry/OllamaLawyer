@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <script>
+      try {
+        var s = localStorage.getItem("color-scheme");
+        if (s === "light" || s === "dark") {
+          document.querySelector('meta[name="color-scheme"]').content = s;
+        }
+      } catch (e) {}
+    </script>
+    <meta name="description" content="OllamaLawyer — автономный локальный ИИ помощник-юрист на базе Ollama с проверяемыми цитатами, правками .docx и умными папками." />
+    <title>OllamaLawyer — Автономный ИИ помощник-юрист</title>
+    <script type="module" crossorigin src="/assets/index-CjTE5c_d.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-U9oWjvZg.css">
+  </head>
+  <body>
+    <div id="root"></div>
+  </body>
+</html>
