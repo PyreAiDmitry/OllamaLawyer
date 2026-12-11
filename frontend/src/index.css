@@ -146,6 +146,12 @@ textarea {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 340px;
   min-height: 100vh;
+  align-items: start;
+}
+
+.shared-shell .citation-panel-aside {
+  position: sticky;
+  top: 0;
 }
 
 @media (max-width: 960px) {
@@ -153,6 +159,7 @@ textarea {
     grid-template-columns: 1fr;
   }
   .shared-shell .citation-panel-aside {
+    position: static;
     display: flex;
     height: auto;
     border-inline-start: none;

@@ -235,24 +235,30 @@ export const SettingsPage: React.FC<Props> = ({ settingsPayload, modelsStatus, o
         </div>
 
         <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 14 }}>
-          <label style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+          <label style={{ display: "inline-flex", alignItems: "flex-start", gap: 8 }}>
             <input
               type="checkbox"
+              style={{ marginTop: 3, flexShrink: 0 }}
               checked={form.offline_mode}
               onChange={(e) => setForm({ ...form, offline_mode: e.target.checked })}
             />
-            <Shield size={15} />
-            <strong>Режим «Только офлайн»</strong> — жёстко блокирует весь исходящий сетевой трафик (поиск, URL, видео, pull моделей).
+            <Shield size={15} style={{ marginTop: 2, flexShrink: 0 }} />
+            <span>
+              <strong>Режим «Только офлайн»</strong> — жёстко блокирует весь исходящий сетевой трафик (поиск, URL, видео, pull моделей).
+            </span>
           </label>
 
-          <label style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+          <label style={{ display: "inline-flex", alignItems: "flex-start", gap: 8 }}>
             <input
               type="checkbox"
+              style={{ marginTop: 3, flexShrink: 0 }}
               checked={form.lan_enabled}
               onChange={(e) => setForm({ ...form, lan_enabled: e.target.checked })}
             />
-            <Wifi size={15} />
-            <strong>Совместный доступ в локальной сети (LAN)</strong> — открывает только ссылки <code>/shared/&lt;token&gt;</code>; ваш основной интерфейс остаётся строго на <code>127.0.0.1</code>.
+            <Wifi size={15} style={{ marginTop: 2, flexShrink: 0 }} />
+            <span>
+              <strong>Совместный доступ в локальной сети (LAN)</strong> — открывает только ссылки <code>/shared/&lt;token&gt;</code>; ваш основной интерфейс остаётся строго на <code>127.0.0.1</code>.
+            </span>
           </label>
         </div>
 

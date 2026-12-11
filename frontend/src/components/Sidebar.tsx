@@ -155,7 +155,7 @@ export const Sidebar: React.FC<Props> = ({
                   <button
                     type="button"
                     className={`nav-item-btn${isActive ? " active" : ""}`}
-                    style={{ flex: 1 }}
+                    style={{ flex: 1, minWidth: 0 }}
                     onClick={() => select({ kind: "session", sessionId: s.id })}
                     title={s.title}
                   >
