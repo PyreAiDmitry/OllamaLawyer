@@ -34,23 +34,33 @@ class OllamaClient:
             write=30.0,
             pool=10.0,
         )
-        kwargs: dict[str, Any] = {"base_url": self.base_url, "timeout": timeout}
+        kwargs: dict[str, Any] = {
+            "base_url": self.base_url,
+            "timeout": timeout,
+            "follow_redirects": True,
+        }
         if self._transport is not None:
             kwargs["transport"] = self._transport
         return httpx.AsyncClient(**kwargs)
 
     async def health(self) -> dict[str, Any]:
         try:
-            async with self._make_client(read_timeout=5.0) as client:
+            async with self._make_client(read_timeout=10.0) as client:
                 resp = await client.get("/api/version")
                 resp.raise_for_status()
                 data = resp.json()
-                return {"reachable": True, "version": data.get("version"), "error": None}
+                return {
+                    "reachable": True,
+                    "version": data.get("version"),
+                    "url": self.base_url,
+                    "error": None,
+                }
         except Exception as exc:
             return {
                 "reachable": False,
                 "version": None,
-                "error": f"Не удалось подключиться к локальной Ollama ({self.base_url}): {exc}. Убедитесь, что Ollama запущена.",
+                "url": self.base_url,
+                "error": f"Не удалось подключиться к Ollama ({self.base_url}): {exc}. Проверьте адрес и доступность сервера.",
             }
 
     async def list_models(self) -> list[dict[str, Any]]:
@@ -214,7 +224,7 @@ class OllamaClient:
         encoded_images = [base64.b64encode(b).decode("ascii") for b in image_bytes_list]
         payload = {
             "model": vision_model,
-            "stream": False,
+            "stream": True,
             "messages": [
                 {
                     "role": "user",
@@ -225,11 +235,24 @@ class OllamaClient:
             "options": {"num_ctx": num_ctx, "temperature": 0.1},
         }
         try:
+            parts: list[str] = []
             async with self._make_client() as client:
-                resp = await client.post("/api/chat", json=payload)
-                resp.raise_for_status()
-                data = resp.json()
-                return (data.get("message") or {}).get("content") or ""
+                async with client.stream("POST", "/api/chat", json=payload) as resp:
+                    resp.raise_for_status()
+                    async for line in resp.aiter_lines():
+                        if not line.strip():
+                            continue
+                        try:
+                            data = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        msg = data.get("message") or {}
+                        content = msg.get("content") or ""
+                        if content:
+                            parts.append(content)
+                        if data.get("done"):
+                            break
+            return "".join(parts)
         except Exception as exc:
             raise OllamaConnectionError(
                 f"Ошибка визуального анализа моделью «{vision_model}»: {exc}"

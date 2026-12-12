@@ -182,11 +182,34 @@ export const Sidebar: React.FC<Props> = ({
       <div className="sidebar-footer">
         <div className="status-row">
           <span>
-            <span className={`status-dot ${modelsStatus?.health.reachable ? "ok" : "err"}`} />
-            Ollama {modelsStatus?.health.reachable ? `v${modelsStatus.health.version || "ok"}` : "недоступна"}
+            <span
+              className={`status-dot ${
+                modelsStatus === null ? "" : modelsStatus.health.reachable ? "ok" : "err"
+              }`}
+            />
+            {modelsStatus === null
+              ? "Ollama: проверка…"
+              : `Ollama ${modelsStatus.health.reachable ? `v${modelsStatus.health.version || "ok"}` : "недоступна"}`}
           </span>
           {offlineMode && <span className="badge badge-warn">Офлайн</span>}
         </div>
+        {(modelsStatus?.ollama_url || modelsStatus?.health.url) && (
+          <div
+            style={{
+              fontSize: 11,
+              color: "var(--text-muted)",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
+            }}
+            title={modelsStatus?.ollama_url || modelsStatus?.health.url || ""}
+          >
+            Сервер:{" "}
+            <code>
+              {(modelsStatus?.ollama_url || modelsStatus?.health.url || "").replace(/^https?:\/\//, "")}
+            </code>
+          </div>
+        )}
         <div style={{ fontSize: 11.5, color: "var(--text-muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
           Модель: <strong>{activeModelName}</strong>
         </div>

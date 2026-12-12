@@ -179,12 +179,35 @@ export interface AppSettingsPayload {
   is_reindexing: boolean;
 }
 
+export interface OllamaModelInfo {
+  name: string;
+  size?: number;
+  modified_at?: string;
+  capabilities?: string[];
+  details?: {
+    family?: string;
+    parameter_size?: string;
+    quantization_level?: string;
+  };
+}
+
 export interface ModelsStatusPayload {
   health: {
     reachable: boolean;
     version: string | null;
+    url?: string | null;
     error: string | null;
   };
-  installed: Array<{ name: string; size?: number; modified_at?: string }>;
+  ollama_url?: string;
+  installed: OllamaModelInfo[];
   presets: Record<string, ModelPreset>;
+}
+
+export interface TestOllamaResult {
+  reachable: boolean;
+  version: string | null;
+  error: string | null;
+  latency_ms: number;
+  ollama_url: string;
+  installed: OllamaModelInfo[];
 }

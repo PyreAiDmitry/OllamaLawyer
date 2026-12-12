@@ -4,7 +4,24 @@ import os
 from pathlib import Path
 from typing import Any
 
+from urllib.parse import urlparse
+
 from pydantic import BaseModel, Field
+
+
+def normalize_ollama_url(raw: str) -> str:
+    """Validates and normalizes an Ollama server URL (http/https or bare host:port)."""
+    trimmed = (raw or "").strip()
+    if not trimmed:
+        raise ValueError("URL сервера Ollama не может быть пустым.")
+    if any(ch.isspace() for ch in trimmed):
+        raise ValueError("URL сервера Ollama не должен содержать пробелы.")
+    if "://" not in trimmed:
+        trimmed = f"http://{trimmed}"
+    parsed = urlparse(trimmed)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname:
+        raise ValueError("Разрешены только корректные URL со схемой http:// или https://.")
+    return trimmed.rstrip("/")
 
 
 MODEL_PRESETS: dict[str, dict[str, Any]] = {
@@ -52,7 +69,11 @@ class AppConfig(BaseModel):
         default_factory=lambda: Path(os.environ.get("OLLAMA_LAWYER_DATA_DIR", "data"))
     )
     ollama_url: str = Field(
-        default_factory=lambda: os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")
+        default_factory=lambda: normalize_ollama_url(
+            os.environ.get("OLLAMA_LAWYER_OLLAMA_URL")
+            or os.environ.get("OLLAMA_HOST")
+            or "http://127.0.0.1:11434"
+        )
     )
     host: str = "127.0.0.1"
     port: int = Field(

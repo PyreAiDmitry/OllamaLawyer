@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
-import { Download, RefreshCw, Shield, Wifi } from "lucide-react";
+import { CheckCircle2, Download, Eye, PlugZap, RefreshCw, Shield, Wifi, XCircle } from "lucide-react";
 import { api, streamSSE } from "../api/client";
-import type { AppSettingsPayload, ModelsStatusPayload } from "../types";
+import type { AppSettingsPayload, ModelsStatusPayload, OllamaModelInfo, TestOllamaResult } from "../types";
 
 interface Props {
   settingsPayload: AppSettingsPayload | null;
@@ -9,9 +9,26 @@ interface Props {
   onRefresh: () => Promise<void>;
 }
 
+function isLikelyVisionModel(m: OllamaModelInfo): boolean {
+  if (m.capabilities?.includes("vision")) return true;
+  const lower = m.name.toLowerCase();
+  return (
+    lower.includes("vision") ||
+    lower.includes("-vl") ||
+    lower.includes("llava") ||
+    lower.includes("gemma3") ||
+    lower.includes("qwen3.5") ||
+    lower.includes("qwen3.8")
+  );
+}
+
 export const SettingsPage: React.FC<Props> = ({ settingsPayload, modelsStatus, onRefresh }) => {
   const [form, setForm] = useState(settingsPayload?.settings || null);
   const [saving, setSaving] = useState(false);
+  const [testingUrl, setTestingUrl] = useState(false);
+  const [applyingUrl, setApplyingUrl] = useState(false);
+  const [urlTestResult, setUrlTestResult] = useState<TestOllamaResult | null>(null);
+  const [urlError, setUrlError] = useState<string | null>(null);
   const [restartNeeded, setRestartNeeded] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [pullModelName, setPullModelName] = useState("");
@@ -56,6 +73,69 @@ export const SettingsPage: React.FC<Props> = ({ settingsPayload, modelsStatus, o
   if (!form || !settingsPayload) {
     return <div className="surface-card">Загрузка настроек…</div>;
   }
+
+  const handleTestOllamaUrl = async () => {
+    const raw = form.ollama_url.trim();
+    if (!raw) {
+      setUrlError("Укажите URL сервера Ollama (например: http://127.0.0.1:11434 или https://...trycloudflare.com).");
+      return;
+    }
+    setTestingUrl(true);
+    setUrlError(null);
+    setUrlTestResult(null);
+    try {
+      const res = await api.testOllama(raw);
+      setUrlTestResult(res);
+      if (res.ollama_url && res.ollama_url !== form.ollama_url) {
+        setForm((prev) => (prev ? { ...prev, ollama_url: res.ollama_url } : prev));
+      }
+    } catch (e) {
+      setUrlError((e as Error).message);
+    } finally {
+      setTestingUrl(false);
+    }
+  };
+
+  const handleApplyOllamaUrl = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const raw = form.ollama_url.trim();
+    if (!raw) {
+      setUrlError("Укажите URL сервера Ollama.");
+      return;
+    }
+    setApplyingUrl(true);
+    setUrlError(null);
+    setNotice(null);
+    try {
+      const res = await api.patchSettings({ ollama_url: raw });
+      setForm((prev) => (prev ? { ...prev, ollama_url: res.settings.ollama_url } : prev));
+      setNotice(`Подключение Ollama переключено на ${res.settings.ollama_url} без перезапуска.`);
+      await onRefresh();
+    } catch (err) {
+      setUrlError((err as Error).message);
+    } finally {
+      setApplyingUrl(false);
+    }
+  };
+
+  const handleSelectModel = async (modelName: string, field: "default_model" | "vision_model" = "default_model") => {
+    setSaving(true);
+    setNotice(null);
+    try {
+      const res = await api.patchSettings({ [field]: modelName });
+      setForm((prev) => (prev ? { ...prev, [field]: res.settings[field] } : prev));
+      setNotice(
+        field === "vision_model"
+          ? `Vision-модель переключена на ${modelName}.`
+          : `Активная модель переключена на ${modelName}.`
+      );
+      await onRefresh();
+    } catch (e) {
+      setNotice(`Ошибка выбора модели: ${(e as Error).message}`);
+    } finally {
+      setSaving(false);
+    }
+  };
 
   const handleSave = async () => {
     setSaving(true);
@@ -103,16 +183,144 @@ export const SettingsPage: React.FC<Props> = ({ settingsPayload, modelsStatus, o
 
   const presets = Object.values(settingsPayload.presets);
   const installed = modelsStatus?.installed || [];
+  const installedNames = new Set(installed.map((m) => m.name));
+  const activeUrl = modelsStatus?.ollama_url || modelsStatus?.health.url || settingsPayload.settings.ollama_url;
+  const activeModelMissing =
+    Boolean(modelsStatus?.health.reachable) && installed.length > 0 && !installedNames.has(form.default_model);
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      {/* Dedicated Ollama server URL connection card */}
       <div className="surface-card">
-        <h1 style={{ fontSize: 20 }}>Настройки OllamaLawyer (32 ГБ ОЗУ • RTX 2060 Super 8 ГБ)</h1>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12, flexWrap: "wrap" }}>
+          <div>
+            <h1 id="ollama-conn-heading" style={{ fontSize: 19, margin: 0 }}>
+              Подключение к серверу Ollama (локальный или удалённый URL)
+            </h1>
+            <p style={{ margin: "4px 0 0", color: "var(--text-secondary)", fontSize: 13 }}>
+              Укажите локальный адрес (<code>http://127.0.0.1:11434</code>) или URL удалённого сервера / туннеля (например, <code>https://…trycloudflare.com</code>).
+            </p>
+          </div>
+          <span className={`badge ${modelsStatus?.health.reachable ? "badge-ok" : "badge-err"}`}>
+            {modelsStatus?.health.reachable
+              ? `Подключено • v${modelsStatus.health.version || "ok"} (${installed.length} мод.)`
+              : "Нет связи"}
+          </span>
+        </div>
+
+        <form
+          aria-labelledby="ollama-conn-heading"
+          onSubmit={(e) => void handleApplyOllamaUrl(e)}
+          style={{ marginTop: 12, display: "flex", flexDirection: "column", gap: 10 }}
+        >
+          <div className="field-group" style={{ marginBottom: 0 }}>
+            <label htmlFor="ollama-url-input" className="field-label">
+              URL сервера Ollama
+            </label>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <input
+                id="ollama-url-input"
+                name="ollama_url"
+                type="url"
+                inputMode="url"
+                autoComplete="url"
+                autoCorrect="off"
+                autoCapitalize="none"
+                spellCheck={false}
+                required
+                aria-invalid={urlError ? "true" : undefined}
+                aria-describedby="ollama-url-help"
+                className="input"
+                style={{ flex: "1 1 280px" }}
+                placeholder="http://127.0.0.1:11434 или https://your-host.trycloudflare.com"
+                value={form.ollama_url}
+                onChange={(e) => {
+                  setForm({ ...form, ollama_url: e.target.value });
+                  if (urlError) setUrlError(null);
+                }}
+              />
+              <button
+                type="button"
+                className="btn"
+                disabled={testingUrl || applyingUrl}
+                onClick={() => void handleTestOllamaUrl()}
+              >
+                <PlugZap size={14} /> {testingUrl ? "Проверяю…" : "Проверить подключение"}
+              </button>
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={applyingUrl || testingUrl}
+              >
+                {applyingUrl ? "Применяю…" : "Применить URL"}
+              </button>
+              {form.ollama_url !== "http://127.0.0.1:11434" && (
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  onClick={() => {
+                    setForm({ ...form, ollama_url: "http://127.0.0.1:11434" });
+                    setUrlError(null);
+                  }}
+                >
+                  Локальный (127.0.0.1:11434)
+                </button>
+              )}
+            </div>
+            <div id="ollama-url-help" style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 4 }}>
+              Текущий активный сервер: <code>{activeUrl}</code>. Можно также запускать через <code>--ollama-url &lt;URL&gt;</code> или переменную <code>OLLAMA_LAWYER_OLLAMA_URL</code>.
+            </div>
+          </div>
+
+          {urlError && (
+            <div role="alert" className="alert-banner alert-err">
+              <XCircle size={15} style={{ flexShrink: 0 }} />
+              <span>{urlError}</span>
+            </div>
+          )}
+
+          {urlTestResult && (
+            <div
+              role="status"
+              aria-live="polite"
+              className={`alert-banner ${urlTestResult.reachable ? "alert-ok" : "alert-err"}`}
+            >
+              {urlTestResult.reachable ? (
+                <CheckCircle2 size={15} style={{ flexShrink: 0 }} />
+              ) : (
+                <XCircle size={15} style={{ flexShrink: 0 }} />
+              )}
+              <span>
+                {urlTestResult.reachable
+                  ? `Подключение успешно: Ollama v${urlTestResult.version || "ok"} (${urlTestResult.latency_ms} мс) — найдено моделей: ${urlTestResult.installed.length}.`
+                  : urlTestResult.error || `Не удалось подключиться к ${urlTestResult.ollama_url}`}
+              </span>
+            </div>
+          )}
+        </form>
+      </div>
+
+      <div className="surface-card">
+        <h2 style={{ fontSize: 18, margin: 0 }}>Настройки OllamaLawyer (32 ГБ ОЗУ • RTX 2060 Super 8 ГБ)</h2>
         <p style={{ margin: "4px 0 14px", color: "var(--text-secondary)", fontSize: 13 }}>
           Эмбеддинги ({form.embedding_model}), OCR и Whisper по умолчанию работают в 32 ГБ ОЗУ на CPU, оставляя все 8 ГБ видеопамяти для языковой модели.
         </p>
 
-        {notice && <div className="alert-banner alert-ok" style={{ marginBottom: 12 }}>{notice}</div>}
+        {notice && (
+          <div
+            role={notice.startsWith("Ошибка") ? "alert" : "status"}
+            aria-live="polite"
+            className={`alert-banner ${notice.startsWith("Ошибка") ? "alert-err" : "alert-ok"}`}
+            style={{ marginBottom: 12 }}
+          >
+            {notice}
+          </div>
+        )}
+        {activeModelMissing && (
+          <div className="alert-banner alert-warn" style={{ marginBottom: 12 }}>
+            Активная модель <code>{form.default_model}</code> отсутствует на текущем сервере Ollama — нажмите на одну из доступных моделей ниже, чтобы переключиться в один клик.
+          </div>
+        )}
         {restartNeeded && (
           <div className="alert-banner alert-warn" style={{ marginBottom: 12, justifyContent: "space-between", alignItems: "center" }}>
             <span>Изменён режим локальной сети (LAN). Перезапустите сервер, чтобы применить биндинг.</span>
@@ -131,8 +339,9 @@ export const SettingsPage: React.FC<Props> = ({ settingsPayload, modelsStatus, o
 
         <div className="grid-2">
           <div className="field-group">
-            <label className="field-label">Пресет под ваше железо</label>
+            <label htmlFor="preset-select" className="field-label">Пресет под ваше железо</label>
             <select
+              id="preset-select"
               className="select"
               value={form.active_preset}
               onChange={(e) => {
@@ -155,8 +364,9 @@ export const SettingsPage: React.FC<Props> = ({ settingsPayload, modelsStatus, o
           </div>
 
           <div className="field-group">
-            <label className="field-label">Активная модель Ollama (или hf.co/…)</label>
+            <label htmlFor="default-model-input" className="field-label">Активная модель Ollama (или hf.co/…)</label>
             <input
+              id="default-model-input"
               className="input"
               value={form.default_model}
               onChange={(e) => setForm({ ...form, default_model: e.target.value })}
@@ -164,8 +374,9 @@ export const SettingsPage: React.FC<Props> = ({ settingsPayload, modelsStatus, o
           </div>
 
           <div className="field-group">
-            <label className="field-label">Модель эмбеддингов (CPU RAM, num_gpu=0)</label>
+            <label htmlFor="embedding-model-input" className="field-label">Модель эмбеддингов (CPU RAM, num_gpu=0)</label>
             <input
+              id="embedding-model-input"
               className="input"
               value={form.embedding_model}
               onChange={(e) => setForm({ ...form, embedding_model: e.target.value })}
@@ -173,8 +384,9 @@ export const SettingsPage: React.FC<Props> = ({ settingsPayload, modelsStatus, o
           </div>
 
           <div className="field-group">
-            <label className="field-label">Vision-модель для баннеров (выгружается после шага)</label>
+            <label htmlFor="vision-model-input" className="field-label">Vision-модель для баннеров (выгружается после шага)</label>
             <input
+              id="vision-model-input"
               className="input"
               value={form.vision_model}
               onChange={(e) => setForm({ ...form, vision_model: e.target.value })}
@@ -182,8 +394,9 @@ export const SettingsPage: React.FC<Props> = ({ settingsPayload, modelsStatus, o
           </div>
 
           <div className="field-group">
-            <label className="field-label">Контекст (num_ctx)</label>
+            <label htmlFor="num-ctx-input" className="field-label">Контекст (num_ctx)</label>
             <input
+              id="num-ctx-input"
               type="number"
               className="input"
               value={form.default_num_ctx}
@@ -192,9 +405,10 @@ export const SettingsPage: React.FC<Props> = ({ settingsPayload, modelsStatus, o
           </div>
 
           <div className="field-group">
-            <label className="field-label">Whisper (аудио/видео транскрибация)</label>
+            <label htmlFor="whisper-model-select" className="field-label">Whisper (аудио/видео транскрибация)</label>
             <div style={{ display: "flex", gap: 8 }}>
               <select
+                id="whisper-model-select"
                 className="select"
                 value={form.whisper_model}
                 onChange={(e) => setForm({ ...form, whisper_model: e.target.value })}
@@ -204,6 +418,7 @@ export const SettingsPage: React.FC<Props> = ({ settingsPayload, modelsStatus, o
                 <option value="medium">medium (точнее)</option>
               </select>
               <select
+                aria-label="Устройство Whisper"
                 className="select"
                 value={form.whisper_device}
                 onChange={(e) => setForm({ ...form, whisper_device: e.target.value })}
@@ -214,18 +429,15 @@ export const SettingsPage: React.FC<Props> = ({ settingsPayload, modelsStatus, o
             </div>
           </div>
 
-          <div className="field-group">
-            <label className="field-label">Адрес Ollama</label>
+          <div className="field-group" style={{ gridColumn: "1 / -1" }}>
+            <label htmlFor="searxng-url-input" className="field-label">Опциональный SearXNG URL (резервный поиск)</label>
             <input
-              className="input"
-              value={form.ollama_url}
-              onChange={(e) => setForm({ ...form, ollama_url: e.target.value })}
-            />
-          </div>
-
-          <div className="field-group">
-            <label className="field-label">Опциональный SearXNG URL (резервный поиск)</label>
-            <input
+              id="searxng-url-input"
+              type="url"
+              inputMode="url"
+              autoCorrect="off"
+              autoCapitalize="none"
+              spellCheck={false}
               className="input"
               placeholder="http://127.0.0.1:8888 (необязательно)"
               value={form.searxng_url}
@@ -311,6 +523,7 @@ export const SettingsPage: React.FC<Props> = ({ settingsPayload, modelsStatus, o
         <h2 style={{ fontSize: 16, marginBottom: 8 }}>Модели Ollama</h2>
         <div style={{ display: "flex", gap: 8, marginBottom: 12 }}>
           <input
+            aria-label="Имя модели для скачивания"
             className="input"
             placeholder="Имя модели для скачивания (например: qwen2.5:7b, bge-m3, fableforge-ai/nexus-legal:q4_k_m, hf.co/DICPlay/RusMind-Znanie)"
             value={pullModelName}
@@ -344,19 +557,47 @@ export const SettingsPage: React.FC<Props> = ({ settingsPayload, modelsStatus, o
         {pullProgress && <div className="alert-banner alert-ok" style={{ marginBottom: 12 }}>{pullProgress}</div>}
 
         <div className="field-label" style={{ marginBottom: 6 }}>
-          Установлено локально в Ollama ({installed.length}):
+          Доступно на сервере Ollama ({installed.length}) — нажмите, чтобы сделать активной:
         </div>
         {installed.length === 0 ? (
           <div style={{ fontSize: 13, color: "var(--text-muted)" }}>
             {modelsStatus?.health.reachable ? "Список установленных моделей пуст." : modelsStatus?.health.error}
           </div>
         ) : (
-          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-            {installed.map((m) => (
-              <span key={m.name} className="badge badge-muted">
-                {m.name}
-              </span>
-            ))}
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            {installed.map((m) => {
+              const isSelected = form.default_model === m.name;
+              const isVisionSelected = form.vision_model === m.name;
+              const visionCapable = isLikelyVisionModel(m);
+              const sizeTag = m.details?.parameter_size ? ` (${m.details.parameter_size})` : "";
+              return (
+                <div key={m.name} style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                  <button
+                    type="button"
+                    className={`btn btn-sm${isSelected ? " btn-primary" : ""}`}
+                    disabled={saving}
+                    onClick={() => void handleSelectModel(m.name, "default_model")}
+                    title={`Выбрать ${m.name} как основную модель`}
+                  >
+                    {m.name}
+                    {sizeTag}
+                    {isSelected ? " ✓" : ""}
+                  </button>
+                  {visionCapable && (
+                    <button
+                      type="button"
+                      className={`btn btn-sm${isVisionSelected ? " btn-primary" : " btn-ghost"}`}
+                      style={{ padding: "4px 6px", fontSize: 11.5 }}
+                      disabled={saving}
+                      onClick={() => void handleSelectModel(m.name, "vision_model")}
+                      title={`Назначить ${m.name} как Vision-модель для анализа баннеров`}
+                    >
+                      <Eye size={12} /> {isVisionSelected ? "Vision ✓" : "Vision"}
+                    </button>
+                  )}
+                </div>
+              );
+            })}
           </div>
         )}
       </div>

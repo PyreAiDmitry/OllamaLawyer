@@ -78,31 +78,72 @@ MODE_SYSTEM_PROMPTS: dict[str, str] = {
     ),
 }
 
-_JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
+_JSON_FENCE_RE = re.compile(r"```(?:json)?\s*([\[{].*?[\]}])\s*```", re.DOTALL | re.IGNORECASE)
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL | re.IGNORECASE)
+_OUTER_MD_FENCE_RE = re.compile(r"^\s*```(?:markdown|md)\s*\n(.*?)\n```\s*$", re.DOTALL | re.IGNORECASE)
+_TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
+
+
+def _unwrap_outer_markdown_fence(text: str) -> str:
+    m = _OUTER_MD_FENCE_RE.match(text)
+    if m:
+        return m.group(1).strip()
+    return text
+
+
+def _normalize_structured_payload(parsed: Any) -> dict[str, Any] | None:
+    if isinstance(parsed, dict):
+        return parsed
+    if isinstance(parsed, list):
+        dicts = [x for x in parsed if isinstance(x, dict)]
+        if not dicts:
+            return None
+        sample_keys = set().union(*(d.keys() for d in dicts[:3]))
+        if sample_keys & {"anchor_id", "target_quote", "replacement_text"}:
+            return {"edits": dicts}
+        if sample_keys & {"case_number", "court", "holding"}:
+            return {"cases": dicts}
+        return {"items": dicts}
+    return None
+
+
+def _loads_relaxed_json(candidate: str) -> Any:
+    try:
+        return json.loads(candidate)
+    except json.JSONDecodeError:
+        sanitized = _TRAILING_COMMA_RE.sub(r"\1", candidate)
+        return json.loads(sanitized)
 
 
 def parse_resilient_structured_output(raw_text: str) -> tuple[str, dict[str, Any] | None]:
-    """Extracts a trailing/fenced JSON object if valid; otherwise degrades cleanly to raw Markdown."""
+    """Extracts a trailing/fenced JSON object or array if valid; strips <think> and outer markdown fences."""
     if not raw_text:
         return "", None
 
-    matches = list(_JSON_FENCE_RE.finditer(raw_text))
+    cleaned_input = _THINK_BLOCK_RE.sub("", raw_text).strip()
+    if not cleaned_input:
+        return "", None
+
+    matches = list(_JSON_FENCE_RE.finditer(cleaned_input))
     for match in reversed(matches):
         candidate = match.group(1).strip()
         try:
-            parsed = json.loads(candidate)
-            if isinstance(parsed, dict):
-                clean_md = (raw_text[: match.start()] + raw_text[match.end() :]).strip()
-                return clean_md or raw_text, parsed
+            parsed = _loads_relaxed_json(candidate)
+            normalized = _normalize_structured_payload(parsed)
+            if normalized is not None:
+                clean_md = (cleaned_input[: match.start()] + cleaned_input[match.end() :]).strip()
+                clean_md = _unwrap_outer_markdown_fence(clean_md)
+                return clean_md or _unwrap_outer_markdown_fence(cleaned_input), normalized
         except json.JSONDecodeError:
             # Malformed JSON from small local model: strip broken json fence so UI stays readable
-            clean_md = (raw_text[: match.start()] + raw_text[match.end() :]).strip()
-            return clean_md or raw_text, None
+            clean_md = (cleaned_input[: match.start()] + cleaned_input[match.end() :]).strip()
+            clean_md = _unwrap_outer_markdown_fence(clean_md)
+            return clean_md or _unwrap_outer_markdown_fence(cleaned_input), None
 
     # Handle unclosed ```json fence emitted by truncated small model
-    unclosed = re.search(r"```json\b.*$", raw_text, re.DOTALL | re.IGNORECASE)
+    unclosed = re.search(r"```json\b.*$", cleaned_input, re.DOTALL | re.IGNORECASE)
     if unclosed:
-        clean_md = raw_text[: unclosed.start()].strip()
-        return clean_md or raw_text, None
+        clean_md = _unwrap_outer_markdown_fence(cleaned_input[: unclosed.start()].strip())
+        return clean_md or _unwrap_outer_markdown_fence(cleaned_input), None
 
-    return raw_text.strip(), None
+    return _unwrap_outer_markdown_fence(cleaned_input), None

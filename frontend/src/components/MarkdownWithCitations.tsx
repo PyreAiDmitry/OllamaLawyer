@@ -15,27 +15,41 @@ function renderInlineText(
   onSelectCitation: (id: string) => void,
   keyPrefix: string
 ): React.ReactNode[] {
-  // Tokenize **bold** and [S1] citation tags safely without dangerouslySetInnerHTML
-  const tokens = text.split(/(\[S\d+\]|\*\*[^*]+\*\*)/g);
+  // Tokenize **bold** and single/grouped [S1] / [S1, S2] citation tags safely without dangerouslySetInnerHTML
+  const tokens = text.split(/(\[S\d+(?:\s*,\s*S\d+)*\]|\*\*[^*]+\*\*)/g);
   return tokens.map((tok, idx) => {
-    const citeMatch = tok.match(/^\[(S\d+)\]$/);
-    if (citeMatch) {
-      const id = citeMatch[1];
-      const isActive = activeCitationId === id;
+    const citeGroupMatch = tok.match(/^\[(S\d+(?:\s*,\s*S\d+)*)\]$/);
+    if (citeGroupMatch) {
+      const ids = citeGroupMatch[1].split(/\s*,\s*/);
       return (
-        <button
-          key={`${keyPrefix}-${idx}`}
-          type="button"
-          className={`cite-chip${isActive ? " active" : ""}`}
-          onClick={() => onSelectCitation(id)}
-          aria-label={`Источник ${id}`}
-        >
-          {id}
-        </button>
+        <React.Fragment key={`${keyPrefix}-${idx}`}>
+          {ids.map((id, cIdx) => {
+            const isActive = activeCitationId === id;
+            return (
+              <button
+                key={`${keyPrefix}-${idx}-${cIdx}`}
+                type="button"
+                className={`cite-chip${isActive ? " active" : ""}`}
+                onClick={() => onSelectCitation(id)}
+                aria-label={`Источник ${id}`}
+              >
+                {id}
+              </button>
+            );
+          })}
+        </React.Fragment>
       );
     }
     if (tok.startsWith("**") && tok.endsWith("**") && tok.length > 4) {
-      return <strong key={`${keyPrefix}-${idx}`}>{tok.slice(2, -2)}</strong>;
+      const inner = tok.slice(2, -2);
+      if (/\[S\d+/.test(inner)) {
+        return (
+          <strong key={`${keyPrefix}-${idx}`}>
+            {renderInlineText(inner, activeCitationId, onSelectCitation, `${keyPrefix}-${idx}-b`)}
+          </strong>
+        );
+      }
+      return <strong key={`${keyPrefix}-${idx}`}>{inner}</strong>;
     }
     return <React.Fragment key={`${keyPrefix}-${idx}`}>{tok}</React.Fragment>;
   });

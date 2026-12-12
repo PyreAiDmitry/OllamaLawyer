@@ -47,7 +47,8 @@ class VerificationReport:
         }
 
 
-_CITATION_TAG_RE = re.compile(r"\[(S\d+)\]")
+_CITATION_GROUP_RE = re.compile(r"\[(S\d+(?:\s*,\s*S\d+)*)\]")
+_CITATION_ID_RE = re.compile(r"S\d+")
 _STATUTE_RE = re.compile(
     r"(?:(?:ч\.\s*\d+\s+|п\.\s*\d+(?:\.\d+)?\s+)*(?:ст\.|стать[яиейю])\s*(\d+(?:\.\d+)?)"
     r"(?:\s+(Федеральн\w*\s+закон\w*(?:\s+от\s+[\d\.]+)?\s*№?\s*\d+(?:-ФЗ)?|ГК\s*РФ|АПК\s*РФ|ГПК\s*РФ|ТК\s*РФ|НК\s*РФ|УК\s*РФ|КоАП\s*РФ|ЖК\s*РФ|СК\s*РФ|ФЗ[\-\s№]*\d+(?:-ФЗ)?|\d+-ФЗ|ЗоЗПП))?)",
@@ -57,6 +58,14 @@ _CASE_NUM_RE = re.compile(
     r"\b(?:А\d{2}-\d{3,7}/\d{2,4}|№\s*\d-\d{2,6}/\d{2,4}|30[0-9]-ЭС\d{2}-\d{3,6})\b",
     re.IGNORECASE,
 )
+
+
+def _extract_citation_ids(text: str) -> list[str]:
+    out: list[str] = []
+    for grp in _CITATION_GROUP_RE.finditer(text):
+        out.extend(_CITATION_ID_RE.findall(grp.group(1)))
+    return out
+
 
 _CODE_SYNONYMS: dict[str, list[str]] = {
     "гк рф": ["гк рф", "гражданск", "гражданского кодекса"],
@@ -110,8 +119,7 @@ def verify_response(
     unverified_claims: list[dict[str, str]] = []
     seen_unverified: set[str] = set()
 
-    for m in _CITATION_TAG_RE.finditer(markdown_text):
-        sid = m.group(1)
+    for sid in _extract_citation_ids(markdown_text):
         if sid not in by_id:
             key = f"missing:{sid}"
             if key not in seen_unverified:
@@ -164,7 +172,7 @@ def verify_response(
         flags=re.IGNORECASE,
     )
     for sent in sentences:
-        sent_tags = [t for t in _CITATION_TAG_RE.findall(sent) if t in by_id]
+        sent_tags = [t for t in _extract_citation_ids(sent) if t in by_id]
         sent_sources_blob = "\n".join(
             f"{by_id[t].get('title', '')} {by_id[t].get('locator', '')} {by_id[t].get('quote', '')}"
             for t in sent_tags

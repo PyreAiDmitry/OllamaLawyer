@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import signal
+import time
 from typing import Any, AsyncIterator, Literal
 from urllib.parse import urlparse
 
@@ -11,8 +12,8 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from ollama_lawyer.config import MODEL_PRESETS
-from ollama_lawyer.services.ollama_client import OllamaConnectionError
+from ollama_lawyer.config import MODEL_PRESETS, normalize_ollama_url
+from ollama_lawyer.services.ollama_client import OllamaClient, OllamaConnectionError
 from ollama_lawyer.services.security import OfflineBlockedError, discover_lan_ipv4_addresses
 
 router = APIRouter(tags=["settings_and_models"])
@@ -50,12 +51,23 @@ class SettingsPatchRequest(BaseModel):
     @field_validator("ollama_url")
     @classmethod
     def _check_ollama_url(cls, v: str | None) -> str | None:
-        return _validate_http_url(v, allow_empty=False)
+        if v is None:
+            return None
+        return normalize_ollama_url(v)
 
     @field_validator("searxng_url")
     @classmethod
     def _check_searxng_url(cls, v: str | None) -> str | None:
         return _validate_http_url(v, allow_empty=True)
+
+
+class TestOllamaRequest(BaseModel):
+    ollama_url: str
+
+    @field_validator("ollama_url")
+    @classmethod
+    def _check_url(cls, v: str) -> str:
+        return normalize_ollama_url(v)
 
 
 class ModelPullRequest(BaseModel):
@@ -106,6 +118,29 @@ def patch_settings(body: SettingsPatchRequest, request: Request) -> dict[str, An
     }
 
 
+@router.post("/api/settings/test-ollama")
+async def test_ollama_connection(body: TestOllamaRequest) -> dict[str, Any]:
+    """Tests connectivity and available models on a local or remote Ollama URL without restarting."""
+    probe = OllamaClient(base_url=body.ollama_url, timeout_seconds=15)
+    t0 = time.perf_counter()
+    health = await probe.health()
+    latency_ms = int((time.perf_counter() - t0) * 1000)
+    installed: list[dict[str, Any]] = []
+    if health["reachable"]:
+        try:
+            installed = await probe.list_models()
+        except OllamaConnectionError:
+            installed = []
+    return {
+        "reachable": health["reachable"],
+        "version": health["version"],
+        "error": health["error"],
+        "latency_ms": latency_ms,
+        "ollama_url": body.ollama_url,
+        "installed": installed,
+    }
+
+
 @router.get("/api/settings/lan-ips")
 def get_lan_ips(request: Request) -> dict[str, Any]:
     return {
@@ -149,6 +184,7 @@ async def get_models_status(request: Request) -> dict[str, Any]:
             installed = []
     return {
         "health": health,
+        "ollama_url": ollama.base_url,
         "installed": installed,
         "presets": MODEL_PRESETS,
     }

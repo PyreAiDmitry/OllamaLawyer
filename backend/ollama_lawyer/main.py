@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import argparse
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import AsyncIterator
@@ -10,7 +12,7 @@ from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
 from ollama_lawyer.api import folders, sessions, settings_models, shared, workflows
-from ollama_lawyer.config import AppConfig
+from ollama_lawyer.config import AppConfig, normalize_ollama_url
 from ollama_lawyer.db.connection import Database
 from ollama_lawyer.db.repositories import Repository
 from ollama_lawyer.ingestion.worker import IngestionWorker
@@ -24,18 +26,35 @@ from ollama_lawyer.workflows.base import WorkflowRunner
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 
+def parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="OllamaLawyer — автономный ИИ помощник-юрист")
+    parser.add_argument(
+        "--ollama-url",
+        dest="ollama_url",
+        default=None,
+        help="URL сервера Ollama (например: http://127.0.0.1:11434 или https://....trycloudflare.com)",
+    )
+    parser.add_argument("--host", default=None, help="Хост прослушивания (по умолчанию 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=None, help="Порт сервера (по умолчанию 8000)")
+    parser.add_argument("--data-dir", dest="data_dir", default=None, help="Каталог данных SQLite и файлов")
+    return parser.parse_args(argv)
+
+
 def create_app(
     *,
     config: AppConfig | None = None,
     ollama_client: OllamaClient | None = None,
     searcher: WebLegalSearcher | None = None,
     bound_host: str = "127.0.0.1",
+    ollama_url_override: str | None = None,
 ) -> FastAPI:
     cfg = config or AppConfig()
     cfg.ensure_dirs()
     db = Database(cfg.db_path)
     db.init_schema()
     repo = Repository(db, cfg)
+    if ollama_url_override:
+        repo.update_settings({"ollama_url": normalize_ollama_url(ollama_url_override)})
     settings = repo.get_settings()
 
     ollama = ollama_client or OllamaClient(
@@ -118,18 +137,33 @@ def create_app(
     return app
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     import sys
 
-    cfg = AppConfig()
+    args = parse_cli_args(argv)
+    cfg_kwargs: dict[str, object] = {}
+    if args.data_dir:
+        cfg_kwargs["data_dir"] = Path(args.data_dir)
+    if args.port:
+        cfg_kwargs["port"] = args.port
+    if args.host:
+        cfg_kwargs["host"] = args.host
+    cfg = AppConfig(**cfg_kwargs)
     cfg.ensure_dirs()
+
+    explicit_ollama = args.ollama_url or os.environ.get("OLLAMA_LAWYER_OLLAMA_URL")
     db = Database(cfg.db_path)
     db.init_schema()
     repo = Repository(db, cfg)
+    if explicit_ollama:
+        repo.update_settings({"ollama_url": normalize_ollama_url(explicit_ollama)})
     settings = repo.get_settings()
-    bind_host = "0.0.0.0" if settings.get("lan_enabled") else cfg.host
-    app = create_app(config=cfg, bound_host=bind_host)
-    print(f"OllamaLawyer запущен на http://{bind_host}:{cfg.port} (LAN={'ВКЛ' if bind_host == '0.0.0.0' else 'ВЫКЛ'})")
+    bind_host = args.host or ("0.0.0.0" if settings.get("lan_enabled") else cfg.host)
+    app = create_app(config=cfg, bound_host=bind_host, ollama_url_override=explicit_ollama)
+    print(
+        f"OllamaLawyer запущен на http://{bind_host}:{cfg.port} "
+        f"(LAN={'ВКЛ' if bind_host == '0.0.0.0' else 'ВЫКЛ'}, Ollama={app.state.ollama.base_url})"
+    )
     server = uvicorn.Server(uvicorn.Config(app, host=bind_host, port=cfg.port, log_level="info"))
     app.state.uvicorn_server = server
     server.run()

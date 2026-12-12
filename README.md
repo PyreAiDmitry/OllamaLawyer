@@ -50,6 +50,18 @@ uv pip install --python .venv/bin/python -e ".[dev]"
 ./scripts/start.sh
 ```
 
+### Подключение к удалённому или нестандартному серверу Ollama
+По умолчанию используется локальный `http://127.0.0.1:11434`, но можно подключить любой локальный/сетевой сервер Ollama или HTTPS-туннель (например, Cloudflare Tunnel / Tailscale):
+1. **Через веб-интерфейс:** откройте раздел **«Настройки и модели»** → введите URL в поле **«URL сервера Ollama»** → нажмите **«Проверить подключение»** (покажет версию Ollama, задержку и список моделей) → **«Применить URL»** (переключение происходит мгновенно, без перезапуска) → выберите доступную модель в один клик.
+2. **Через аргумент запуска:**
+   ```bash
+   # Windows
+   scripts\start.bat --ollama-url https://your-ollama-host.trycloudflare.com
+   # Linux / macOS
+   ./scripts/start.sh --ollama-url https://your-ollama-host.trycloudflare.com
+   ```
+3. **Через переменную окружения:** задайте `OLLAMA_LAWYER_OLLAMA_URL` (приоритетнее) или `OLLAMA_HOST` перед запуском.
+
 ---
 
 ## Рекомендуемые модели под RTX 2060 Super (8 ГБ VRAM) + 32 ГБ ОЗУ

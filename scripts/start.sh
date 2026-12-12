@@ -12,7 +12,7 @@ export OLLAMA_LAWYER_SUPERVISED=1
 
 while true; do
   set +e
-  .venv/bin/python -m ollama_lawyer.main
+  .venv/bin/python -m ollama_lawyer.main "$@"
   rc=$?
   set -e
   if [ "$rc" -eq 42 ]; then

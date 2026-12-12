@@ -5,15 +5,16 @@ import { CitationPanel } from "../components/CitationPanel";
 import { DiffViewer } from "../components/DiffViewer";
 import { MarkdownWithCitations } from "../components/MarkdownWithCitations";
 import { RedlineChecklist } from "../components/RedlineChecklist";
+import { SettingsPage } from "../pages/SettingsPage";
 import { SharedFolderView } from "../pages/SharedFolderView";
 import { SmartFolderPage } from "../pages/SmartFolderPage";
 
 describe("OllamaLawyer frontend components", () => {
-  it("MarkdownWithCitations renders clickable [S1] badges and unverified warnings", () => {
+  it("MarkdownWithCitations renders clickable [S1], [S1, S2], and bold **[S3]** badges plus unverified warnings", () => {
     const onSelect = vi.fn();
     render(
       <MarkdownWithCitations
-        content="Применить проценты по ст. 395 ГК РФ [S1] и проверить ст. 333 ГК РФ."
+        content="Применить проценты по ст. 395 ГК РФ [S1, S2], а также **[S3]** и проверить ст. 333 ГК РФ."
         unverifiedClaims={[
           { label: "ст. 333 ГК РФ", reason: "Не подтверждено источником", kind: "unverified_statute" },
         ]}
@@ -22,9 +23,12 @@ describe("OllamaLawyer frontend components", () => {
       />
     );
 
-    const badge = screen.getByRole("button", { name: /S1/ });
-    fireEvent.click(badge);
+    fireEvent.click(screen.getByRole("button", { name: /S1/ }));
     expect(onSelect).toHaveBeenCalledWith("S1");
+    fireEvent.click(screen.getByRole("button", { name: /S2/ }));
+    expect(onSelect).toHaveBeenCalledWith("S2");
+    fireEvent.click(screen.getByRole("button", { name: /S3/ }));
+    expect(onSelect).toHaveBeenCalledWith("S3");
     expect(screen.getByText(/Требует проверки/i)).toBeInTheDocument();
     expect(screen.getAllByText(/ст\. 333 ГК РФ/).length).toBeGreaterThanOrEqual(2);
   });
@@ -241,6 +245,122 @@ describe("OllamaLawyer frontend components", () => {
     // Wait for background poll (1500ms interval) to complete and transition scan.pdf -> ready
     await waitFor(() => expect(screen.getByText("ready")).toBeInTheDocument(), { timeout: 3500 });
     expect(textarea.value).toBe("Черновик пользователя — не стирать!");
+    vi.unstubAllGlobals();
+  });
+
+  it("SettingsPage tests a custom Ollama URL, applies it, and selects an installed model on click", async () => {
+    const onRefresh = vi.fn().mockResolvedValue(undefined);
+    const mockFetch = vi.fn().mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === "/api/settings/test-ollama") {
+        const body = JSON.parse(String(init?.body || "{}"));
+        return {
+          ok: true,
+          json: async () => ({
+            reachable: true,
+            version: "0.40.21",
+            error: null,
+            latency_ms: 42,
+            ollama_url: String(body.ollama_url).replace(/\/+$/, ""),
+            installed: [
+              { name: "qwen3:8b", details: { parameter_size: "8.2B" } },
+              { name: "qwen3.5:9b", capabilities: ["completion", "vision"] },
+            ],
+          }),
+        };
+      }
+      if (url === "/api/settings" && init?.method === "PATCH") {
+        const body = JSON.parse(String(init?.body || "{}"));
+        return {
+          ok: true,
+          json: async () => ({
+            settings: {
+              active_preset: "fast_8gb",
+              default_model: body.default_model || "qwen2.5:7b",
+              embedding_model: "bge-m3",
+              vision_model: body.vision_model || "gemma3:4b",
+              whisper_model: "small",
+              whisper_device: "cpu",
+              default_num_ctx: 8192,
+              offline_mode: false,
+              lan_enabled: false,
+              ollama_url: body.ollama_url || "https://example.trycloudflare.com",
+              searxng_url: "",
+            },
+            restart_required: false,
+          }),
+        };
+      }
+      return { ok: true, json: async () => ({}) };
+    });
+    vi.stubGlobal("fetch", mockFetch);
+
+    render(
+      <SettingsPage
+        settingsPayload={{
+          settings: {
+            active_preset: "fast_8gb",
+            default_model: "qwen2.5:7b",
+            embedding_model: "bge-m3",
+            vision_model: "gemma3:4b",
+            whisper_model: "small",
+            whisper_device: "cpu",
+            default_num_ctx: 8192,
+            offline_mode: false,
+            lan_enabled: false,
+            ollama_url: "http://127.0.0.1:11434",
+            searxng_url: "",
+          },
+          presets: {
+            fast_8gb: {
+              id: "fast_8gb",
+              label: "Быстрый",
+              model: "qwen2.5:7b",
+              num_ctx: 8192,
+              vram_estimate_gb: 5.2,
+              ram_estimate_gb: 2.0,
+              description: "desc",
+            },
+          },
+          lan_ips: ["127.0.0.1"],
+          port: 8000,
+          bound_host: "127.0.0.1",
+          reindex_required: false,
+          mismatched_chunks: 0,
+          is_reindexing: false,
+        }}
+        modelsStatus={{
+          health: { reachable: true, version: "0.40.21", error: null },
+          installed: [
+            { name: "qwen3:8b" },
+            { name: "qwen3.5:9b" },
+          ],
+          presets: {},
+        }}
+        onRefresh={onRefresh}
+      />
+    );
+
+    const urlInput = screen.getByLabelText(/URL сервера Ollama/i) as HTMLInputElement;
+    fireEvent.change(urlInput, { target: { value: "https://example.trycloudflare.com/" } });
+    fireEvent.click(screen.getByRole("button", { name: /Проверить подключение/i }));
+
+    expect(await screen.findByText(/Ollama v0\.40\.21/i)).toBeInTheDocument();
+    expect(screen.getByText(/42 мс/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Применить URL/i }));
+    await waitFor(() => expect(onRefresh).toHaveBeenCalled());
+
+    const modelBtn = screen.getByRole("button", { name: /qwen3:8b/i });
+    fireEvent.click(modelBtn);
+    await waitFor(() =>
+      expect(mockFetch).toHaveBeenCalledWith(
+        "/api/settings",
+        expect.objectContaining({
+          method: "PATCH",
+          body: expect.stringContaining('"default_model":"qwen3:8b"'),
+        })
+      )
+    );
     vi.unstubAllGlobals();
   });
 });

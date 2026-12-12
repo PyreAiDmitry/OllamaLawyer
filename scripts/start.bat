@@ -20,7 +20,7 @@ if "%OPENED_BROWSER%"=="0" (
     start "" cmd /c "timeout /t 2 /nobreak >nul && start http://127.0.0.1:8000"
 )
 
-.venv\Scripts\python.exe -m ollama_lawyer.main
+.venv\Scripts\python.exe -m ollama_lawyer.main %*
 set EXIT_CODE=%ERRORLEVEL%
 
 if "%EXIT_CODE%"=="42" (

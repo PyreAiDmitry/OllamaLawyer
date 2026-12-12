@@ -5,6 +5,7 @@ import type {
   SessionSummary,
   ShareLinkRecord,
   SmartFolder,
+  TestOllamaResult,
 } from "../types";
 
 export interface SSECallbacks {
@@ -254,5 +255,10 @@ export const api = {
       body: JSON.stringify(patch),
     }),
   restartServer: () => jsonRequest<{ restarting: boolean; message?: string }>("/api/settings/restart", { method: "POST" }),
+  testOllama: (ollamaUrl: string) =>
+    jsonRequest<TestOllamaResult>("/api/settings/test-ollama", {
+      method: "POST",
+      body: JSON.stringify({ ollama_url: ollamaUrl }),
+    }),
   getModels: () => jsonRequest<ModelsStatusPayload>("/api/models"),
 };
