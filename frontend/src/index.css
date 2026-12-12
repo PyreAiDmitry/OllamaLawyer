@@ -145,21 +145,27 @@ textarea {
 .shared-shell {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 340px;
-  min-height: 100vh;
-  align-items: start;
+  height: 100vh;
+  overflow: hidden;
 }
 
-.shared-shell .citation-panel-aside {
-  position: sticky;
-  top: 0;
+.shared-shell > main {
+  height: 100vh;
+  overflow-y: auto;
+  min-width: 0;
 }
 
 @media (max-width: 960px) {
   .shared-shell {
     grid-template-columns: 1fr;
+    height: auto;
+    overflow: visible;
+  }
+  .shared-shell > main {
+    height: auto;
+    overflow: visible;
   }
   .shared-shell .citation-panel-aside {
-    position: static;
     display: flex;
     height: auto;
     border-inline-start: none;

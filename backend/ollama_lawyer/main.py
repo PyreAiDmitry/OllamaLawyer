@@ -90,7 +90,11 @@ def create_app(
     def _serve_spa_index():
         index_file = STATIC_DIR / "index.html"
         if index_file.exists():
-            return FileResponse(str(index_file), media_type="text/html")
+            return FileResponse(
+                str(index_file),
+                media_type="text/html",
+                headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+            )
         return HTMLResponse(
             "<!doctype html><html lang='ru'><body><h1>OllamaLawyer</h1>"
             "<p>Фронтенд ещё не собран. Запустите scripts/build_frontend.sh.</p></body></html>"
